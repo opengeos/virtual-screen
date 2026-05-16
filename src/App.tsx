@@ -256,8 +256,8 @@ function App() {
               <p className="eyebrow">iPad</p>
               <h2>{session ? "Scan to connect" : "Start a session"}</h2>
               <p>
-                Open the link in Safari on the iPad. The token expires automatically and
-                accepts one active viewer.
+                Open the link in Safari on the iPad. The URL stays the same while the active
+                session controls whether streaming is available.
               </p>
             </div>
             <div className="qr-frame">

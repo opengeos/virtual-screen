@@ -97,7 +97,8 @@ pub fn client_html() -> &'static str {
       <video id="keepalive" playsinline></video>
     </div>
     <script>
-      const token = location.pathname.split("/").filter(Boolean).pop();
+      const pathParts = location.pathname.split("/").filter(Boolean);
+      const token = pathParts[0] === "client" && pathParts.length > 1 ? pathParts[1] : "";
       const status = document.getElementById("status");
       const stream = document.getElementById("stream");
       const screen = document.getElementById("screen");
@@ -236,7 +237,7 @@ pub fn client_html() -> &'static str {
       function boot() {
         stream.onload = () => setStatus("Connected");
         stream.onerror = () => setStatus("Stream unavailable");
-        stream.src = `/stream/${token}`;
+        stream.src = token ? `/stream/${encodeURIComponent(token)}` : "/stream";
       }
 
       fullscreenButton.addEventListener("click", enterFullscreen);

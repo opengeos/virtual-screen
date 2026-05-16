@@ -140,10 +140,9 @@ impl SessionManager {
         });
 
         let url = format!(
-            "http://{}:{}/client/{}",
+            "http://{}:{}/client",
             network::format_url_host(bind_addr),
-            port,
-            peer_session.token
+            port
         );
         *self.runtime.lock().await = Some(ServiceRuntime {
             handle,
@@ -204,6 +203,14 @@ impl SessionRegistry {
             .filter(|session| session.token == token && !session.is_expired())
             .cloned()
     }
+
+    async fn get_active_valid(&self) -> Option<PeerSession> {
+        let active = self.active.lock().await;
+        active
+            .as_ref()
+            .filter(|session| !session.is_expired())
+            .cloned()
+    }
 }
 
 #[derive(Clone)]
@@ -215,9 +222,12 @@ struct AppState {
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/client/:token", get(client_handler))
-        .route("/stream/:token", get(stream_handler))
-        .route("/signal/:token", get(signal_handler))
+        .route("/client", get(client_handler))
+        .route("/client/:token", get(token_client_handler))
+        .route("/stream", get(stream_handler))
+        .route("/stream/:token", get(token_stream_handler))
+        .route("/signal", get(signal_handler))
+        .route("/signal/:token", get(token_signal_handler))
         .with_state(state)
 }
 
@@ -229,7 +239,15 @@ async fn health(AxumState(state): AxumState<AppState>) -> Json<HealthResponse> {
     })
 }
 
-async fn client_handler(
+async fn client_handler(AxumState(state): AxumState<AppState>) -> Response {
+    if state.registry.get_active_valid().await.is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    client_response()
+}
+
+async fn token_client_handler(
     Path(token): Path<String>,
     AxumState(state): AxumState<AppState>,
 ) -> Response {
@@ -237,6 +255,10 @@ async fn client_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
+    client_response()
+}
+
+fn client_response() -> Response {
     Response::builder()
         .header(CACHE_CONTROL, "no-store")
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
@@ -250,15 +272,24 @@ async fn client_handler(
         })
 }
 
-async fn stream_handler(
+async fn stream_handler(AxumState(state): AxumState<AppState>) -> Response {
+    let Some(session) = state.registry.get_active_valid().await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    stream_response(session, state.shutdown_tx.subscribe())
+}
+
+async fn token_stream_handler(
     Path(token): Path<String>,
     AxumState(state): AxumState<AppState>,
 ) -> Response {
     let Some(session) = state.registry.get_valid(&token).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    stream_response(session, state.shutdown_tx.subscribe())
+}
 
+fn stream_response(session: PeerSession, mut shutdown_rx: watch::Receiver<bool>) -> Response {
     let stream = async_stream::stream! {
         let mut command = match streaming::mjpeg_command(&session.capture_source, &session.resolution) {
             Ok(command) => command,
@@ -330,7 +361,16 @@ async fn stream_handler(
         })
 }
 
-async fn signal_handler(
+async fn signal_handler(ws: WebSocketUpgrade, AxumState(state): AxumState<AppState>) -> Response {
+    let Some(session) = state.registry.get_active_valid().await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let shutdown_rx = state.shutdown_tx.subscribe();
+
+    ws.on_upgrade(move |socket| handle_socket(socket, session, shutdown_rx))
+}
+
+async fn token_signal_handler(
     Path(token): Path<String>,
     ws: WebSocketUpgrade,
     AxumState(state): AxumState<AppState>,
