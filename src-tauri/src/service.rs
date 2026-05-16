@@ -55,7 +55,16 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
-    pub fn new(resolution: VirtualDisplayRequest, codec: Codec) -> Self {
+    pub async fn new(resolution: VirtualDisplayRequest, codec: Codec) -> Result<Self, String> {
+        let capture_source = crate::display::prepare_capture_source(&resolution).await?;
+        Ok(Self::with_capture_source(resolution, codec, capture_source))
+    }
+
+    fn with_capture_source(
+        resolution: VirtualDisplayRequest,
+        codec: Codec,
+        capture_source: CaptureSource,
+    ) -> Self {
         let token = generate_token();
         let expires_at = Instant::now() + TOKEN_TTL;
         let expires_at_epoch_ms = SystemTime::now()
@@ -63,12 +72,6 @@ impl PeerSession {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_millis())
             .unwrap_or_default();
-        let capture_source = CaptureSource::X11Rectangle {
-            x: 0,
-            y: 0,
-            width: resolution.width,
-            height: resolution.height,
-        };
         let streaming_plan = streaming::plan_pipeline(&capture_source, &resolution, codec);
 
         Self {
@@ -406,7 +409,7 @@ mod tests {
 
     #[test]
     fn token_expires() {
-        let mut session = PeerSession::new(
+        let mut session = PeerSession::with_capture_source(
             VirtualDisplayRequest {
                 width: 1920,
                 height: 1080,
@@ -414,6 +417,12 @@ mod tests {
                 position: DisplayPosition::Right,
             },
             Codec::Vp8,
+            CaptureSource::X11Rectangle {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
         );
         session.expires_at = Instant::now() - Duration::from_secs(1);
 
@@ -423,7 +432,7 @@ mod tests {
     #[tokio::test]
     async fn registry_rejects_wrong_token() {
         let registry = SessionRegistry::default();
-        let session = PeerSession::new(
+        let session = PeerSession::with_capture_source(
             VirtualDisplayRequest {
                 width: 1920,
                 height: 1080,
@@ -431,6 +440,12 @@ mod tests {
                 position: DisplayPosition::Right,
             },
             Codec::H264,
+            CaptureSource::X11Rectangle {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
         );
         registry.set(session).await;
 

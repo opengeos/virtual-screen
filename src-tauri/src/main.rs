@@ -54,7 +54,7 @@ async fn start_session(
     }
 
     let codec = streaming::Codec::parse(&request.codec)?;
-    let peer_session = PeerSession::new(request.resolution, codec);
+    let peer_session = PeerSession::new(request.resolution, codec).await?;
     state
         .sessions
         .start(request.interface_name.as_deref(), peer_session)

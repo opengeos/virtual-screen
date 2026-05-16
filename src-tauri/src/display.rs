@@ -68,6 +68,12 @@ pub struct XrandrOutput {
     pub y: Option<i32>,
 }
 
+impl XrandrOutput {
+    pub fn is_known_virtual(&self) -> bool {
+        self.name.starts_with("VIRTUAL") || self.name.starts_with("Virtual")
+    }
+}
+
 pub async fn detect_display_capability() -> DisplayCapability {
     let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
@@ -90,21 +96,20 @@ pub async fn detect_display_capability() -> DisplayCapability {
 
     if is_kde && session_type == "x11" {
         let outputs = xrandr_outputs().await.unwrap_or_default();
-        let has_known_safe_output = outputs.iter().any(|output| {
-            !output.connected
-                && (output.name.starts_with("VIRTUAL") || output.name.starts_with("Virtual"))
-        });
+        let has_known_safe_output = outputs.iter().any(XrandrOutput::is_known_virtual);
+        let capture_ready = has_known_safe_output
+            && command_exists("xrandr").await
+            && gst_element_exists("ximagesrc").await;
 
         return DisplayCapability {
             backend: DisplayBackend::KdeX11,
             can_create_virtual_display: has_known_safe_output,
-            capture_available: command_exists("xrandr").await
-                && gst_element_exists("ximagesrc").await,
+            capture_available: capture_ready,
             warnings: if has_known_safe_output {
                 Vec::new()
             } else {
                 vec![
-                    "KDE X11 was detected, but XRandR did not expose a known-safe virtual output."
+                    "KDE X11 was detected, but XRandR did not expose a VIRTUAL output for extension."
                         .to_string(),
                 ]
             },
@@ -118,6 +123,150 @@ pub async fn detect_display_capability() -> DisplayCapability {
         capture_available: false,
         warnings: vec!["Virtual Screen MVP currently targets KDE on X11 or Wayland.".to_string()],
         fallback_guidance: fallback_guidance(),
+    }
+}
+
+pub async fn prepare_capture_source(
+    request: &VirtualDisplayRequest,
+) -> Result<CaptureSource, String> {
+    match std::env::var("XDG_SESSION_TYPE").as_deref() {
+        Ok("x11") => prepare_x11_capture_source(request).await,
+        Ok("wayland") => Err(
+            "Wayland virtual display setup is not implemented yet. Use KDE's ScreenCast portal setup guidance."
+                .to_string(),
+        ),
+        _ => Err("Virtual Screen needs a KDE X11 or KDE Wayland session.".to_string()),
+    }
+}
+
+async fn prepare_x11_capture_source(
+    request: &VirtualDisplayRequest,
+) -> Result<CaptureSource, String> {
+    let outputs = xrandr_outputs().await?;
+    let Some(virtual_output) = outputs.iter().find(|output| output.is_known_virtual()) else {
+        return Err(
+            "No XRandR VIRTUAL output is available. Configure a virtual output before starting an extended iPad session."
+                .to_string(),
+        );
+    };
+
+    if !virtual_output.connected {
+        let anchor = outputs
+            .iter()
+            .find(|output| output.connected && output.primary)
+            .or_else(|| outputs.iter().find(|output| output.connected))
+            .ok_or_else(|| {
+                "No connected XRandR output is available to anchor the iPad display.".to_string()
+            })?;
+        configure_virtual_output(&virtual_output.name, &anchor.name, request).await?;
+    }
+
+    let outputs = xrandr_outputs().await?;
+    let output = outputs
+        .iter()
+        .find(|output| output.name == virtual_output.name && output.connected)
+        .ok_or_else(|| {
+            format!(
+                "XRandR output {} did not become connected.",
+                virtual_output.name
+            )
+        })?;
+
+    xrandr_output_capture_source(output)
+}
+
+fn xrandr_output_capture_source(output: &XrandrOutput) -> Result<CaptureSource, String> {
+    let (Some(x), Some(y), Some(width), Some(height)) =
+        (output.x, output.y, output.width, output.height)
+    else {
+        return Err(format!(
+            "XRandR output {} has no active geometry.",
+            output.name
+        ));
+    };
+
+    Ok(CaptureSource::X11Rectangle {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+async fn configure_virtual_output(
+    output_name: &str,
+    anchor_name: &str,
+    request: &VirtualDisplayRequest,
+) -> Result<(), String> {
+    let modeline = cvt_modeline(request).await?;
+    let mut newmode_args = vec!["--newmode".to_string(), modeline.name.clone()];
+    newmode_args.extend(modeline.args);
+    let _ = run_xrandr(newmode_args).await;
+    let _ = run_xrandr(vec![
+        "--addmode".to_string(),
+        output_name.to_string(),
+        modeline.name.clone(),
+    ])
+    .await;
+
+    let position_arg = match request.position {
+        DisplayPosition::Right => "--right-of",
+        DisplayPosition::Left => "--left-of",
+    };
+    run_xrandr(vec![
+        "--output".to_string(),
+        output_name.to_string(),
+        "--mode".to_string(),
+        modeline.name,
+        position_arg.to_string(),
+        anchor_name.to_string(),
+    ])
+    .await
+}
+
+struct Modeline {
+    name: String,
+    args: Vec<String>,
+}
+
+async fn cvt_modeline(request: &VirtualDisplayRequest) -> Result<Modeline, String> {
+    let mut command = Command::new("cvt");
+    command
+        .arg(request.width.to_string())
+        .arg(request.height.to_string())
+        .arg(request.refresh_rate.to_string());
+    let output = command_output(command, "cvt").await?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+
+    parse_cvt_modeline(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| "Failed to parse cvt modeline output.".to_string())
+}
+
+fn parse_cvt_modeline(output: &str) -> Option<Modeline> {
+    let line = output
+        .lines()
+        .find(|line| line.trim_start().starts_with("Modeline "))?;
+    let mut parts = line.split_whitespace();
+    parts.next()?;
+    let name = parts.next()?.trim_matches('"').to_string();
+    let args = parts.map(ToString::to_string).collect::<Vec<_>>();
+    if args.is_empty() {
+        return None;
+    }
+
+    Some(Modeline { name, args })
+}
+
+async fn run_xrandr(args: Vec<String>) -> Result<(), String> {
+    let mut command = Command::new("xrandr");
+    command.args(args);
+    let output = command_output(command, "xrandr").await?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
     }
 }
 
@@ -249,8 +398,7 @@ fn fallback_guidance() -> Vec<String> {
     vec![
         "Use KDE Wayland with a ScreenCast portal that exposes virtual monitor support."
             .to_string(),
-        "On X11, attach an HDMI dummy plug or configure a virtual output that appears in XRandR."
-            .to_string(),
+        "On X11, configure a virtual output that appears as VIRTUAL in XRandR.".to_string(),
         "After setup, run the compatibility check again before starting a session.".to_string(),
     ]
 }
@@ -272,5 +420,41 @@ mod tests {
         assert_eq!(outputs[0].height, Some(1080));
         assert_eq!(outputs[1].name, "VIRTUAL1");
         assert!(!outputs[1].connected);
+    }
+
+    #[test]
+    fn parses_cvt_modeline() {
+        let modeline = parse_cvt_modeline(
+            "# 2384x1668 59.99 Hz (CVT)\nModeline \"2384x1668_60.00\"  335.00  2384 2560 2816 3248  1668 1671 1681 1720 -hsync +vsync\n",
+        )
+        .expect("modeline should parse");
+
+        assert_eq!(modeline.name, "2384x1668_60.00");
+        assert_eq!(modeline.args[0], "335.00");
+        assert_eq!(modeline.args.last().map(String::as_str), Some("+vsync"));
+    }
+
+    #[test]
+    fn builds_capture_source_from_xrandr_geometry() {
+        let source = xrandr_output_capture_source(&XrandrOutput {
+            name: "VIRTUAL1".to_string(),
+            connected: true,
+            primary: false,
+            width: Some(2388),
+            height: Some(1668),
+            x: Some(1920),
+            y: Some(0),
+        })
+        .expect("active output should produce a capture source");
+
+        assert_eq!(
+            source,
+            CaptureSource::X11Rectangle {
+                x: 1920,
+                y: 0,
+                width: 2388,
+                height: 1668,
+            }
+        );
     }
 }
