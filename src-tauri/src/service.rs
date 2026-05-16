@@ -15,13 +15,18 @@ use axum::{
         header::{CACHE_CONTROL, CONTENT_TYPE},
         StatusCode,
     },
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
-use tokio::{io::AsyncReadExt, net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio::{
+    io::AsyncReadExt,
+    net::TcpListener,
+    sync::{watch, Mutex},
+    task::JoinHandle,
+};
 
 use crate::{
     client,
@@ -103,6 +108,7 @@ pub struct SessionManager {
 
 struct ServiceRuntime {
     handle: JoinHandle<()>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl SessionManager {
@@ -121,8 +127,12 @@ impl SessionManager {
             .map_err(|err| format!("failed to read local server address: {err}"))?
             .port();
 
+        let (shutdown_tx, _) = watch::channel(false);
         self.registry.set(peer_session.clone()).await;
-        let app = router(self.registry.clone());
+        let app = router(AppState {
+            registry: self.registry.clone(),
+            shutdown_tx: shutdown_tx.clone(),
+        });
         let handle = tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, app).await {
                 eprintln!("Virtual Screen local service stopped with error: {err}");
@@ -135,7 +145,10 @@ impl SessionManager {
             port,
             peer_session.token
         );
-        *self.runtime.lock().await = Some(ServiceRuntime { handle });
+        *self.runtime.lock().await = Some(ServiceRuntime {
+            handle,
+            shutdown_tx,
+        });
 
         Ok(SessionInfo {
             token: peer_session.token,
@@ -150,6 +163,7 @@ impl SessionManager {
 
     pub async fn stop(&self) {
         if let Some(runtime) = self.runtime.lock().await.take() {
+            let _ = runtime.shutdown_tx.send(true);
             runtime.handle.abort();
         }
         self.registry.clear().await;
@@ -192,17 +206,23 @@ impl SessionRegistry {
     }
 }
 
-fn router(registry: Arc<SessionRegistry>) -> Router {
+#[derive(Clone)]
+struct AppState {
+    registry: Arc<SessionRegistry>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/client/:token", get(client_handler))
         .route("/stream/:token", get(stream_handler))
         .route("/signal/:token", get(signal_handler))
-        .with_state(registry)
+        .with_state(state)
 }
 
-async fn health(AxumState(registry): AxumState<Arc<SessionRegistry>>) -> Json<HealthResponse> {
-    let active = registry.active.lock().await;
+async fn health(AxumState(state): AxumState<AppState>) -> Json<HealthResponse> {
+    let active = state.registry.active.lock().await;
     Json(HealthResponse {
         ok: true,
         active_session: active.as_ref().is_some_and(|session| !session.is_expired()),
@@ -211,22 +231,33 @@ async fn health(AxumState(registry): AxumState<Arc<SessionRegistry>>) -> Json<He
 
 async fn client_handler(
     Path(token): Path<String>,
-    AxumState(registry): AxumState<Arc<SessionRegistry>>,
+    AxumState(state): AxumState<AppState>,
 ) -> Response {
-    if registry.get_valid(&token).await.is_none() {
+    if state.registry.get_valid(&token).await.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    Html(client::client_html()).into_response()
+    Response::builder()
+        .header(CACHE_CONTROL, "no-store")
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(client::client_html()))
+        .unwrap_or_else(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to build client response: {err}"),
+            )
+                .into_response()
+        })
 }
 
 async fn stream_handler(
     Path(token): Path<String>,
-    AxumState(registry): AxumState<Arc<SessionRegistry>>,
+    AxumState(state): AxumState<AppState>,
 ) -> Response {
-    let Some(session) = registry.get_valid(&token).await else {
+    let Some(session) = state.registry.get_valid(&token).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
 
     let stream = async_stream::stream! {
         let mut command = match streaming::mjpeg_command(&session.capture_source, &session.resolution) {
@@ -261,14 +292,23 @@ async fn stream_handler(
 
         let mut buffer = vec![0_u8; 16 * 1024];
         loop {
-            match stdout.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(bytes_read) => {
-                    yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&buffer[..bytes_read]));
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_ok() && *shutdown_rx.borrow() {
+                        break;
+                    }
                 }
-                Err(err) => {
-                    yield Err(err);
-                    break;
+                read_result = stdout.read(&mut buffer) => {
+                    match read_result {
+                        Ok(0) => break,
+                        Ok(bytes_read) => {
+                            yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&buffer[..bytes_read]));
+                        }
+                        Err(err) => {
+                            yield Err(err);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -293,16 +333,21 @@ async fn stream_handler(
 async fn signal_handler(
     Path(token): Path<String>,
     ws: WebSocketUpgrade,
-    AxumState(registry): AxumState<Arc<SessionRegistry>>,
+    AxumState(state): AxumState<AppState>,
 ) -> Response {
-    let Some(session) = registry.get_valid(&token).await else {
+    let Some(session) = state.registry.get_valid(&token).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let shutdown_rx = state.shutdown_tx.subscribe();
 
-    ws.on_upgrade(move |socket| handle_socket(socket, session))
+    ws.on_upgrade(move |socket| handle_socket(socket, session, shutdown_rx))
 }
 
-async fn handle_socket(mut socket: WebSocket, session: PeerSession) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    session: PeerSession,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let _ = send_status(
         &mut socket,
         format!(
@@ -325,41 +370,55 @@ async fn handle_socket(mut socket: WebSocket, session: PeerSession) {
     )
     .await;
 
-    while let Some(Ok(message)) = socket.recv().await {
-        match message {
-            Message::Text(text) => {
-                let parsed = serde_json::from_str::<ClientSignal>(&text);
-                match parsed {
-                    Ok(ClientSignal::ViewerReady { user_agent }) => {
-                        let viewer = user_agent.unwrap_or_else(|| "unknown viewer".to_string());
-                        let _ = send_status(
-                            &mut socket,
-                            format!("Viewer ready from {viewer}. Media sender pending."),
-                        )
-                        .await;
-                    }
-                    Ok(ClientSignal::Offer { sdp }) => {
-                        let _ = send_status(
-                            &mut socket,
-                            format!(
-                                "Offer received ({} bytes). GStreamer WebRTC sender is not attached yet.",
-                                sdp.len()
-                            ),
-                        )
-                        .await;
-                    }
-                    Ok(ClientSignal::IceCandidate { candidate }) => {
-                        let _ = candidate;
-                    }
-                    Err(err) => {
-                        let _ =
-                            send_status(&mut socket, format!("Invalid signaling message: {err}"))
-                                .await;
-                    }
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_ok() && *shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            message = socket.recv() => {
+                let Some(Ok(message)) = message else {
+                    break;
+                };
+
+                match message {
+                    Message::Text(text) => {
+                        let parsed = serde_json::from_str::<ClientSignal>(&text);
+                        match parsed {
+                            Ok(ClientSignal::ViewerReady { user_agent }) => {
+                                let viewer = user_agent.unwrap_or_else(|| "unknown viewer".to_string());
+                                let _ = send_status(
+                                    &mut socket,
+                                    format!("Viewer ready from {viewer}. Media sender pending."),
+                                )
+                                .await;
+                            }
+                            Ok(ClientSignal::Offer { sdp }) => {
+                                let _ = send_status(
+                                    &mut socket,
+                                    format!(
+                                        "Offer received ({} bytes). GStreamer WebRTC sender is not attached yet.",
+                                        sdp.len()
+                                    ),
+                                )
+                                .await;
+                            }
+                            Ok(ClientSignal::IceCandidate { candidate }) => {
+                                let _ = candidate;
+                            }
+                            Err(err) => {
+                                let _ =
+                                    send_status(&mut socket, format!("Invalid signaling message: {err}"))
+                                        .await;
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
         }
     }
 }
