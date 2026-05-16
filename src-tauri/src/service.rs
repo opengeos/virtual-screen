@@ -25,7 +25,7 @@ use tokio::{io::AsyncReadExt, net::TcpListener, sync::Mutex, task::JoinHandle};
 
 use crate::{
     client,
-    display::{CaptureCleanup, CaptureSource, VirtualDisplayRequest},
+    display::{CaptureSource, VirtualDisplayRequest},
     network,
     streaming::{self, Codec, StreamingPlan},
 };
@@ -49,7 +49,6 @@ pub struct PeerSession {
     pub resolution: VirtualDisplayRequest,
     pub codec: Codec,
     pub capture_source: CaptureSource,
-    pub cleanup: Option<CaptureCleanup>,
     pub expires_at: Instant,
     pub expires_at_epoch_ms: u128,
     pub streaming_plan: StreamingPlan,
@@ -62,7 +61,6 @@ impl PeerSession {
             resolution,
             codec,
             prepared.source,
-            prepared.cleanup,
         ))
     }
 
@@ -70,7 +68,6 @@ impl PeerSession {
         resolution: VirtualDisplayRequest,
         codec: Codec,
         capture_source: CaptureSource,
-        cleanup: Option<CaptureCleanup>,
     ) -> Self {
         let token = generate_token();
         let expires_at = Instant::now() + TOKEN_TTL;
@@ -86,7 +83,6 @@ impl PeerSession {
             resolution,
             codec,
             capture_source,
-            cleanup,
             expires_at,
             expires_at_epoch_ms,
             streaming_plan,
@@ -157,9 +153,7 @@ impl SessionManager {
         if let Some(runtime) = self.runtime.lock().await.take() {
             runtime.handle.abort();
         }
-        if let Some(session) = self.registry.clear().await {
-            crate::display::cleanup_capture_source(session.cleanup.as_ref()).await;
-        }
+        self.registry.clear().await;
     }
 }
 
@@ -173,8 +167,8 @@ impl SessionRegistry {
         *self.active.lock().await = Some(session);
     }
 
-    async fn clear(&self) -> Option<PeerSession> {
-        self.active.lock().await.take()
+    async fn clear(&self) {
+        *self.active.lock().await = None;
     }
 
     async fn get_valid(&self, token: &str) -> Option<PeerSession> {
@@ -435,7 +429,6 @@ mod tests {
                 framebuffer_width: 1920,
                 framebuffer_height: 1080,
             },
-            None,
         );
         session.expires_at = Instant::now() - Duration::from_secs(1);
 
@@ -461,7 +454,6 @@ mod tests {
                 framebuffer_width: 1920,
                 framebuffer_height: 1080,
             },
-            None,
         );
         registry.set(session).await;
 
