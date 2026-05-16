@@ -13,7 +13,7 @@
 
 body {
   margin: 0;
-  min-width: 960px;
+  min-width: 0;
   min-height: 100vh;
 }
 
@@ -77,6 +77,10 @@ select {
   margin-bottom: 14px;
 }
 
+.panel-heading.compact {
+  margin-bottom: 10px;
+}
+
 label {
   display: grid;
   gap: 7px;
@@ -116,6 +120,7 @@ select {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  min-width: 0;
   padding: 24px;
 }
 
@@ -124,6 +129,14 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+}
+
+.toolbar > div:first-child {
+  min-width: 0;
+}
+
+.toolbar h2 {
+  overflow-wrap: anywhere;
 }
 
 .eyebrow {
@@ -164,6 +177,23 @@ button.danger {
   background: #bb2b38;
 }
 
+button.icon-button {
+  width: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+}
+
+button.icon-button.approve {
+  border-color: #1a7f37;
+  background: #1a7f37;
+}
+
+button.icon-button.deny {
+  border-color: #bb2b38;
+  background: #bb2b38;
+}
+
 button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
@@ -171,7 +201,7 @@ button:disabled {
 
 .session-grid {
   display: grid;
-  grid-template-columns: minmax(360px, 0.9fr) minmax(360px, 1.1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
   gap: 20px;
   align-items: start;
 }
@@ -227,6 +257,106 @@ code {
 .error {
   border-radius: 6px;
   padding: 10px 12px;
+}
+
+.viewer-requests {
+  margin-bottom: 18px;
+}
+
+.viewer-list {
+  display: grid;
+  gap: 10px;
+}
+
+.viewer-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  border: 1px solid #d9dee7;
+  border-radius: 8px;
+  padding: 10px;
+  background: #f9fafb;
+}
+
+.viewer-row div:first-child {
+  min-width: 0;
+}
+
+.viewer-row strong,
+.viewer-row span {
+  display: block;
+}
+
+.viewer-row span {
+  color: #637083;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.viewer-actions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  align-self: start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.status-pill {
+  border-radius: 999px;
+  padding: 4px 8px;
+  background: #edf0f4;
+  color: #425066;
+  font-size: 12px;
+  font-weight: 800;
+  text-transform: capitalize;
+}
+
+.status-pill.approved {
+  background: #dafbe1;
+  color: #116329;
+}
+
+.status-pill.denied {
+  background: #ffebe9;
+  color: #8f1722;
+}
+
+.empty-state {
+  margin: 0;
+  color: #637083;
+}
+
+@media (min-width: 1180px) {
+  .viewer-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .viewer-actions {
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 860px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .sidebar {
+    border-right: 0;
+    border-bottom: 1px solid #d9dee7;
+  }
+
+  .toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .actions {
+    flex-wrap: wrap;
+  }
 }
 
 .warning {

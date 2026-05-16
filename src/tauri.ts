@@ -45,6 +45,13 @@ export interface CompatibilityCheck {
   fallback_guidance: string[];
 }
 
+export interface ViewerRequest {
+  viewer_id: string;
+  user_agent: string;
+  status: "pending" | "approved" | "denied";
+  requested_at_epoch_ms: number;
+}
+
 export async function listNetworkInterfaces(): Promise<NetworkInterface[]> {
   return invoke("list_network_interfaces");
 }
@@ -59,4 +66,16 @@ export async function startSession(request: SessionRequest): Promise<SessionInfo
 
 export async function stopSession(): Promise<void> {
   return invoke("stop_session");
+}
+
+export async function listViewerRequests(): Promise<ViewerRequest[]> {
+  return invoke("list_viewer_requests");
+}
+
+export async function approveViewer(viewerId: string): Promise<void> {
+  return invoke("approve_viewer", { viewerId });
+}
+
+export async function denyViewer(viewerId: string): Promise<void> {
+  return invoke("deny_viewer", { viewerId });
 }

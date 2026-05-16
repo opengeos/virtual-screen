@@ -11,7 +11,7 @@ use compatibility::CompatibilityCheck;
 use display::VirtualDisplayRequest;
 use network::NetworkInterface;
 use serde::Deserialize;
-use service::{PeerSession, SessionInfo, SessionManager};
+use service::{PeerSession, SessionInfo, SessionManager, ViewerRequest};
 use tauri::State;
 
 #[derive(Clone)]
@@ -67,6 +67,23 @@ async fn stop_session(state: State<'_, MonitorState>) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn list_viewer_requests(
+    state: State<'_, MonitorState>,
+) -> Result<Vec<ViewerRequest>, String> {
+    Ok(state.sessions.viewer_requests().await)
+}
+
+#[tauri::command]
+async fn approve_viewer(viewer_id: String, state: State<'_, MonitorState>) -> Result<(), String> {
+    state.sessions.approve_viewer(&viewer_id).await
+}
+
+#[tauri::command]
+async fn deny_viewer(viewer_id: String, state: State<'_, MonitorState>) -> Result<(), String> {
+    state.sessions.deny_viewer(&viewer_id).await
+}
+
 fn main() {
     let state = MonitorState {
         sessions: Arc::new(SessionManager::default()),
@@ -78,7 +95,10 @@ fn main() {
             list_network_interfaces,
             run_compatibility_check,
             start_session,
-            stop_session
+            stop_session,
+            list_viewer_requests,
+            approve_viewer,
+            deny_viewer
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Virtual Screen");

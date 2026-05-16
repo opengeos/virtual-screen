@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     process::Stdio,
     sync::Arc,
@@ -9,14 +10,14 @@ use axum::{
     body::{Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, State as AxumState,
+        Path, Query, State as AxumState,
     },
     http::{
         header::{CACHE_CONTROL, CONTENT_TYPE},
         StatusCode,
     },
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use rand::{distributions::Alphanumeric, Rng};
@@ -47,6 +48,22 @@ pub struct SessionInfo {
     pub expires_at_epoch_ms: u128,
     pub codec: String,
     pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewerRequest {
+    pub viewer_id: String,
+    pub user_agent: String,
+    pub status: ViewerStatus,
+    pub requested_at_epoch_ms: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewerStatus {
+    Pending,
+    Approved,
+    Denied,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +184,22 @@ impl SessionManager {
         }
         self.registry.clear().await;
     }
+
+    pub async fn viewer_requests(&self) -> Vec<ViewerRequest> {
+        self.registry.viewer_requests().await
+    }
+
+    pub async fn approve_viewer(&self, viewer_id: &str) -> Result<(), String> {
+        self.registry
+            .set_viewer_status(viewer_id, ViewerStatus::Approved)
+            .await
+    }
+
+    pub async fn deny_viewer(&self, viewer_id: &str) -> Result<(), String> {
+        self.registry
+            .set_viewer_status(viewer_id, ViewerStatus::Denied)
+            .await
+    }
 }
 
 async fn bind_session_listener(bind_addr: IpAddr) -> Result<TcpListener, String> {
@@ -185,6 +218,7 @@ async fn bind_session_listener(bind_addr: IpAddr) -> Result<TcpListener, String>
 #[derive(Default)]
 struct SessionRegistry {
     active: Mutex<Option<PeerSession>>,
+    viewers: Mutex<HashMap<String, ViewerRequest>>,
 }
 
 impl SessionRegistry {
@@ -194,6 +228,7 @@ impl SessionRegistry {
 
     async fn clear(&self) {
         *self.active.lock().await = None;
+        self.viewers.lock().await.clear();
     }
 
     async fn get_valid(&self, token: &str) -> Option<PeerSession> {
@@ -211,6 +246,44 @@ impl SessionRegistry {
             .filter(|session| !session.is_expired())
             .cloned()
     }
+
+    async fn register_viewer(&self, viewer_id: String, user_agent: String) -> ViewerRequest {
+        let mut viewers = self.viewers.lock().await;
+        viewers
+            .entry(viewer_id.clone())
+            .or_insert_with(|| ViewerRequest {
+                viewer_id,
+                user_agent,
+                status: ViewerStatus::Pending,
+                requested_at_epoch_ms: current_epoch_ms(),
+            })
+            .clone()
+    }
+
+    async fn viewer_request(&self, viewer_id: &str) -> Option<ViewerRequest> {
+        self.viewers.lock().await.get(viewer_id).cloned()
+    }
+
+    async fn viewer_requests(&self) -> Vec<ViewerRequest> {
+        let mut requests: Vec<_> = self.viewers.lock().await.values().cloned().collect();
+        requests.sort_by_key(|request| request.requested_at_epoch_ms);
+        requests
+    }
+
+    async fn set_viewer_status(&self, viewer_id: &str, status: ViewerStatus) -> Result<(), String> {
+        let mut viewers = self.viewers.lock().await;
+        let Some(request) = viewers.get_mut(viewer_id) else {
+            return Err("Viewer request was not found.".to_string());
+        };
+        request.status = status;
+        Ok(())
+    }
+
+    async fn is_viewer_approved(&self, viewer_id: &str) -> bool {
+        self.viewer_request(viewer_id)
+            .await
+            .is_some_and(|request| request.status == ViewerStatus::Approved)
+    }
 }
 
 #[derive(Clone)]
@@ -222,6 +295,8 @@ struct AppState {
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/viewer/request", post(register_viewer_handler))
+        .route("/viewer/:viewer_id/status", get(viewer_status_handler))
         .route("/client", get(client_handler))
         .route("/client/:token", get(token_client_handler))
         .route("/stream", get(stream_handler))
@@ -229,6 +304,45 @@ fn router(state: AppState) -> Router {
         .route("/signal", get(signal_handler))
         .route("/signal/:token", get(token_signal_handler))
         .with_state(state)
+}
+
+async fn register_viewer_handler(
+    AxumState(state): AxumState<AppState>,
+    Json(request): Json<RegisterViewerRequest>,
+) -> Response {
+    if state.registry.get_active_valid().await.is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    let viewer_id = request.viewer_id.trim();
+    if viewer_id.is_empty() || viewer_id.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid viewer id").into_response();
+    }
+
+    let viewer = state
+        .registry
+        .register_viewer(
+            viewer_id.to_string(),
+            request
+                .user_agent
+                .unwrap_or_else(|| "unknown viewer".to_string()),
+        )
+        .await;
+    Json(viewer).into_response()
+}
+
+async fn viewer_status_handler(
+    Path(viewer_id): Path<String>,
+    AxumState(state): AxumState<AppState>,
+) -> Response {
+    if state.registry.get_active_valid().await.is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    match state.registry.viewer_request(&viewer_id).await {
+        Some(request) => Json(request).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn health(AxumState(state): AxumState<AppState>) -> Json<HealthResponse> {
@@ -272,7 +386,14 @@ fn client_response() -> Response {
         })
 }
 
-async fn stream_handler(AxumState(state): AxumState<AppState>) -> Response {
+async fn stream_handler(
+    Query(query): Query<ViewerQuery>,
+    AxumState(state): AxumState<AppState>,
+) -> Response {
+    if !state.registry.is_viewer_approved(&query.viewer_id).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
     let Some(session) = state.registry.get_active_valid().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -281,8 +402,13 @@ async fn stream_handler(AxumState(state): AxumState<AppState>) -> Response {
 
 async fn token_stream_handler(
     Path(token): Path<String>,
+    Query(query): Query<ViewerQuery>,
     AxumState(state): AxumState<AppState>,
 ) -> Response {
+    if !state.registry.is_viewer_approved(&query.viewer_id).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
     let Some(session) = state.registry.get_valid(&token).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -361,7 +487,15 @@ fn stream_response(session: PeerSession, mut shutdown_rx: watch::Receiver<bool>)
         })
 }
 
-async fn signal_handler(ws: WebSocketUpgrade, AxumState(state): AxumState<AppState>) -> Response {
+async fn signal_handler(
+    Query(query): Query<ViewerQuery>,
+    ws: WebSocketUpgrade,
+    AxumState(state): AxumState<AppState>,
+) -> Response {
+    if !state.registry.is_viewer_approved(&query.viewer_id).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
     let Some(session) = state.registry.get_active_valid().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -372,9 +506,14 @@ async fn signal_handler(ws: WebSocketUpgrade, AxumState(state): AxumState<AppSta
 
 async fn token_signal_handler(
     Path(token): Path<String>,
+    Query(query): Query<ViewerQuery>,
     ws: WebSocketUpgrade,
     AxumState(state): AxumState<AppState>,
 ) -> Response {
+    if !state.registry.is_viewer_approved(&query.viewer_id).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
     let Some(session) = state.registry.get_valid(&token).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -481,6 +620,27 @@ fn generate_token() -> String {
         .take(32)
         .map(char::from)
         .collect()
+}
+
+fn current_epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterViewerRequest {
+    #[serde(rename = "viewerId")]
+    viewer_id: String,
+    #[serde(rename = "userAgent")]
+    user_agent: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ViewerQuery {
+    #[serde(rename = "viewerId")]
+    viewer_id: String,
 }
 
 #[derive(Debug, Serialize)]

@@ -2,12 +2,15 @@ import { useEffect, useMemo, useState } from "react";
 import QRCode from "qrcode";
 import {
   Activity,
+  Check,
   CheckCircle2,
   MonitorUp,
   Play,
   RefreshCw,
+  ShieldCheck,
   Square,
   Wifi,
+  X,
 } from "lucide-react";
 import {
   CompatibilityCheck,
@@ -15,7 +18,11 @@ import {
   NetworkInterface,
   ResolutionPreset,
   SessionInfo,
+  ViewerRequest,
+  approveViewer,
+  denyViewer,
   listNetworkInterfaces,
+  listViewerRequests,
   runCompatibilityCheck,
   startSession,
   stopSession,
@@ -38,6 +45,7 @@ function App() {
   const [frameRate, setFrameRate] = useState<FrameRate>(15);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>("");
+  const [viewerRequests, setViewerRequests] = useState<ViewerRequest[]>([]);
 
   const selectedAddress = useMemo(() => {
     return interfaces.find((item) => item.name === selectedInterface)?.address ?? "";
@@ -112,6 +120,35 @@ function App() {
       .catch((err) => setError(String(err)));
   }, [session]);
 
+  useEffect(() => {
+    if (!session) {
+      setViewerRequests([]);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function refreshViewers() {
+      try {
+        const requests = await listViewerRequests();
+        if (!cancelled) {
+          setViewerRequests(requests);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(String(err));
+        }
+      }
+    }
+
+    refreshViewers();
+    const interval = window.setInterval(refreshViewers, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [session]);
+
   async function handleStart() {
     setBusy(true);
     setError("");
@@ -135,10 +172,25 @@ function App() {
     try {
       await stopSession();
       setSession(null);
+      setViewerRequests([]);
     } catch (err) {
       setError(String(err));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleViewerDecision(viewerId: string, decision: "approve" | "deny") {
+    setError("");
+    try {
+      if (decision === "approve") {
+        await approveViewer(viewerId);
+      } else {
+        await denyViewer(viewerId);
+      }
+      setViewerRequests(await listViewerRequests());
+    } catch (err) {
+      setError(String(err));
     }
   }
 
@@ -275,6 +327,51 @@ function App() {
               <CheckCircle2 size={18} />
               <h2>Readiness</h2>
             </div>
+            {session ? (
+              <div className="viewer-requests">
+                <div className="panel-heading compact">
+                  <ShieldCheck size={18} />
+                  <h3>Connection Requests</h3>
+                </div>
+                {viewerRequests.length ? (
+                  <div className="viewer-list">
+                    {viewerRequests.map((request) => (
+                      <div className="viewer-row" key={request.viewer_id}>
+                        <div>
+                          <strong>{viewerLabel(request)}</strong>
+                          <span>{request.user_agent}</span>
+                        </div>
+                        <div className="viewer-actions">
+                          <span className={`status-pill ${request.status}`}>{request.status}</span>
+                          {request.status === "pending" ? (
+                            <>
+                              <button
+                                className="icon-button approve"
+                                onClick={() => handleViewerDecision(request.viewer_id, "approve")}
+                                title="Approve"
+                                aria-label="Approve"
+                              >
+                                <Check size={16} />
+                              </button>
+                              <button
+                                className="icon-button deny"
+                                onClick={() => handleViewerDecision(request.viewer_id, "deny")}
+                                title="Deny"
+                                aria-label="Deny"
+                              >
+                                <X size={16} />
+                              </button>
+                            </>
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="empty-state">No viewer requests yet.</p>
+                )}
+              </div>
+            ) : null}
             {compatibility?.warnings.map((warning) => (
               <p className="warning" key={warning}>
                 {warning}
@@ -303,6 +400,11 @@ function App() {
       </section>
     </main>
   );
+}
+
+function viewerLabel(request: ViewerRequest) {
+  const requestedAt = new Date(Number(request.requested_at_epoch_ms));
+  return `Viewer ${request.viewer_id.slice(0, 8)} · ${requestedAt.toLocaleTimeString()}`;
 }
 
 function StatusRow({ label, value }: { label: string; value: string }) {
