@@ -19,7 +19,7 @@ pub fn client_html() -> &'static str {
         place-items: center;
         background: #05070a;
       }
-      video {
+      img {
         width: 100vw;
         height: 100vh;
         object-fit: contain;
@@ -41,66 +41,25 @@ pub fn client_html() -> &'static str {
   </head>
   <body>
     <div id="screen">
-      <video id="video" autoplay playsinline muted></video>
+      <img id="stream" alt="Virtual Screen stream" />
       <div id="status">Connecting to Virtual Screen...</div>
     </div>
     <script>
       const token = location.pathname.split("/").filter(Boolean).pop();
-      const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/signal/${token}`;
       const status = document.getElementById("status");
-      const video = document.getElementById("video");
-      let pc;
+      const stream = document.getElementById("stream");
 
       function setStatus(message) {
         status.textContent = message;
       }
 
-      function send(socket, message) {
-        socket.send(JSON.stringify(message));
+      function boot() {
+        stream.onload = () => setStatus("Connected");
+        stream.onerror = () => setStatus("Stream unavailable");
+        stream.src = `/stream/${token}`;
       }
 
-      async function boot() {
-        const socket = new WebSocket(wsUrl);
-        pc = new RTCPeerConnection({ iceServers: [] });
-        pc.addTransceiver("video", { direction: "recvonly" });
-
-        pc.ontrack = (event) => {
-          video.srcObject = event.streams[0];
-          setStatus("Connected");
-        };
-        pc.onconnectionstatechange = () => {
-          setStatus(`WebRTC ${pc.connectionState}`);
-        };
-        pc.onicecandidate = (event) => {
-          if (event.candidate) {
-            send(socket, { type: "ice-candidate", candidate: event.candidate });
-          }
-        };
-
-        socket.onopen = async () => {
-          setStatus("Paired. Waiting for host media.");
-          send(socket, { type: "viewer-ready", userAgent: navigator.userAgent });
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          send(socket, { type: "offer", sdp: offer.sdp });
-        };
-
-        socket.onmessage = async (event) => {
-          const message = JSON.parse(event.data);
-          if (message.type === "answer") {
-            await pc.setRemoteDescription({ type: "answer", sdp: message.sdp });
-          } else if (message.type === "ice-candidate") {
-            await pc.addIceCandidate(message.candidate);
-          } else if (message.type === "status") {
-            setStatus(message.message);
-          }
-        };
-
-        socket.onclose = () => setStatus("Disconnected from host");
-        socket.onerror = () => setStatus("Connection error");
-      }
-
-      boot().catch((error) => setStatus(String(error)));
+      boot();
     </script>
   </body>
 </html>"#

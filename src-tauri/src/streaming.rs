@@ -45,10 +45,17 @@ pub async fn gst_element_exists(element: &str) -> bool {
 }
 
 pub async fn gst_capabilities() -> (bool, bool, bool) {
-    let webrtc = gst_element_exists("webrtcbin").await;
     let h264 = gst_element_exists("x264enc").await || gst_element_exists("openh264enc").await;
     let vp8 = gst_element_exists("vp8enc").await;
-    (webrtc, h264, vp8)
+    let mjpeg = mjpeg_available().await;
+    (h264, vp8, mjpeg)
+}
+
+pub async fn mjpeg_available() -> bool {
+    gst_element_exists("ximagesrc").await
+        && gst_element_exists("jpegenc").await
+        && gst_element_exists("multipartmux").await
+        && gst_element_exists("fdsink").await
 }
 
 async fn quiet_status_success(mut command: Command) -> bool {
@@ -114,6 +121,48 @@ pub fn plan_pipeline(
     }
 }
 
+pub fn mjpeg_pipeline(
+    source: &CaptureSource,
+    request: &VirtualDisplayRequest,
+) -> Result<String, String> {
+    let source_fragment = match source {
+        CaptureSource::X11Rectangle {
+            x,
+            y,
+            width,
+            height,
+        } => format!(
+            "ximagesrc display-name=:0 startx={x} starty={y} endx={} endy={} use-damage=0",
+            x + *width as i32,
+            y + *height as i32
+        ),
+        CaptureSource::X11Output { name } => {
+            format!("ximagesrc display-name=:0 xid-name={name} use-damage=0")
+        }
+        CaptureSource::PipeWireNode { .. } => {
+            return Err(
+                "MJPEG streaming is currently implemented for X11 capture only.".to_string(),
+            )
+        }
+    };
+    let frame_rate = request.refresh_rate.min(30);
+
+    Ok(format!(
+        "{source_fragment} ! videoconvert ! videoscale ! video/x-raw,width={},height={},framerate={frame_rate}/1 ! jpegenc quality=75 ! multipartmux boundary=frame ! fdsink fd=1",
+        request.width, request.height
+    ))
+}
+
+pub fn mjpeg_command(
+    source: &CaptureSource,
+    request: &VirtualDisplayRequest,
+) -> Result<Command, String> {
+    let pipeline = mjpeg_pipeline(source, request)?;
+    let mut command = Command::new("gst-launch-1.0");
+    command.arg("-q").args(pipeline.split_whitespace());
+    Ok(command)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +185,30 @@ mod tests {
         assert!(plan.pipeline.contains("pipewiresrc path=42"));
         assert!(plan.pipeline.contains("encoding-name=H264"));
         assert_eq!(plan.codec, Codec::H264);
+    }
+
+    #[test]
+    fn builds_mjpeg_pipeline() {
+        let request = VirtualDisplayRequest {
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60,
+            position: DisplayPosition::Right,
+        };
+        let pipeline = mjpeg_pipeline(
+            &CaptureSource::X11Rectangle {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            &request,
+        )
+        .expect("X11 rectangle should produce an MJPEG pipeline");
+
+        assert!(pipeline.contains("ximagesrc"));
+        assert!(pipeline.contains("jpegenc quality=75"));
+        assert!(pipeline.contains("multipartmux boundary=frame"));
+        assert!(pipeline.contains("framerate=30/1"));
     }
 }

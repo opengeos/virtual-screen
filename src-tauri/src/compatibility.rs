@@ -25,7 +25,7 @@ pub async fn run_compatibility_check() -> Result<CompatibilityCheck, String> {
     let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_string());
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_string());
     let display_capability = display::detect_display_capability().await;
-    let (webrtc_available, h264_available, vp8_available) = streaming::gst_capabilities().await;
+    let (h264_available, vp8_available, mjpeg_available) = streaming::gst_capabilities().await;
 
     let mut missing_tools = Vec::new();
     for tool in ["gst-inspect-1.0", "gst-launch-1.0"] {
@@ -43,9 +43,10 @@ pub async fn run_compatibility_check() -> Result<CompatibilityCheck, String> {
     }
 
     let mut warnings = display_capability.warnings;
-    if !webrtc_available {
-        warnings
-            .push("GStreamer webrtcbin is missing, so browser streaming cannot start.".to_string());
+    if !mjpeg_available {
+        warnings.push(
+            "GStreamer MJPEG elements are missing, so browser streaming cannot start.".to_string(),
+        );
     }
     if !h264_available && !vp8_available {
         warnings.push("No supported GStreamer video encoder was found.".to_string());
@@ -56,7 +57,7 @@ pub async fn run_compatibility_check() -> Result<CompatibilityCheck, String> {
         desktop,
         backend: format!("{:?}", display_capability.backend),
         can_create_virtual_display: display_capability.can_create_virtual_display,
-        capture_available: display_capability.capture_available && webrtc_available,
+        capture_available: display_capability.capture_available && mjpeg_available,
         h264_available,
         vp8_available,
         missing_tools,
