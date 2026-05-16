@@ -13,7 +13,7 @@ Virtual Screen is a Tauri desktop app for using an iPad browser as a KDE Linux s
 - Authenticated MJPEG streaming for KDE X11 capture through the browser viewer.
 - GStreamer pipeline planning for the selected resolution and codec.
 
-Automatic virtual display creation is guided unless XRandR exposes a known safe virtual output. On X11, configure a `VIRTUAL` output first if you need the iPad to behave as an extra display instead of mirroring the existing desktop.
+Automatic virtual display creation is guided unless XRandR can create a monitor object or exposes a known safe virtual output. On X11, the app creates an XRandR monitor region for the iPad and streams that region instead of mirroring the existing desktop.
 
 ## Development
 

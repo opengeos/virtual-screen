@@ -319,7 +319,7 @@ function captureSetupMessage(compatibility: CompatibilityCheck) {
   }
 
   if (!compatibility.can_create_virtual_display) {
-    return "Capture is not ready yet. Configure an XRandR VIRTUAL output for the extended iPad display, then click Refresh.";
+    return "Capture is not ready yet. Enable an XRandR virtual monitor target for the extended iPad display, then click Refresh.";
   }
 
   return "Capture is not ready yet. Review the Readiness guidance, then click Refresh.";

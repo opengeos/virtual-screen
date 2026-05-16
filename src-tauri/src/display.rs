@@ -7,6 +7,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const IPAD_MONITOR_NAME: &str = "VirtualScreen-iPad";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VirtualDisplayRequest {
@@ -58,6 +59,21 @@ pub struct DisplayCapability {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCaptureSource {
+    pub source: CaptureSource,
+    pub cleanup: Option<CaptureCleanup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureCleanup {
+    XrandrMonitor {
+        name: String,
+        framebuffer_width: u32,
+        framebuffer_height: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XrandrOutput {
     pub name: String,
     pub connected: bool,
@@ -96,21 +112,22 @@ pub async fn detect_display_capability() -> DisplayCapability {
 
     if is_kde && session_type == "x11" {
         let outputs = xrandr_outputs().await.unwrap_or_default();
-        let has_known_safe_output = outputs.iter().any(XrandrOutput::is_known_virtual);
-        let capture_ready = has_known_safe_output
+        let has_virtual_output = outputs.iter().any(XrandrOutput::is_known_virtual);
+        let has_monitor_objects = xrandr_monitor_objects_available().await;
+        let has_extension_target = has_virtual_output || has_monitor_objects;
+        let capture_ready = has_extension_target
             && command_exists("xrandr").await
-            && command_exists("cvt").await
             && gst_element_exists("ximagesrc").await;
 
         return DisplayCapability {
             backend: DisplayBackend::KdeX11,
-            can_create_virtual_display: has_known_safe_output,
+            can_create_virtual_display: has_extension_target,
             capture_available: capture_ready,
-            warnings: if has_known_safe_output {
+            warnings: if has_extension_target {
                 Vec::new()
             } else {
                 vec![
-                    "KDE X11 was detected, but XRandR did not expose a VIRTUAL output for extension."
+                    "KDE X11 was detected, but XRandR cannot create a virtual monitor for extension."
                         .to_string(),
                 ]
             },
@@ -129,7 +146,7 @@ pub async fn detect_display_capability() -> DisplayCapability {
 
 pub async fn prepare_capture_source(
     request: &VirtualDisplayRequest,
-) -> Result<CaptureSource, String> {
+) -> Result<PreparedCaptureSource, String> {
     match std::env::var("XDG_SESSION_TYPE").as_deref() {
         Ok("x11") => prepare_x11_capture_source(request).await,
         Ok("wayland") => Err(
@@ -142,38 +159,181 @@ pub async fn prepare_capture_source(
 
 async fn prepare_x11_capture_source(
     request: &VirtualDisplayRequest,
-) -> Result<CaptureSource, String> {
+) -> Result<PreparedCaptureSource, String> {
     let outputs = xrandr_outputs().await?;
-    let Some(virtual_output) = outputs.iter().find(|output| output.is_known_virtual()) else {
-        return Err(
-            "No XRandR VIRTUAL output is available. Configure a virtual output before starting an extended iPad session."
-                .to_string(),
-        );
-    };
+    let screen_size = xrandr_screen_size().await?;
 
-    if !virtual_output.connected {
-        let anchor = outputs
+    if let Some(virtual_output) = outputs.iter().find(|output| output.is_known_virtual()) {
+        let output_name = virtual_output.name.clone();
+        if !virtual_output.connected {
+            let anchor = outputs
+                .iter()
+                .find(|output| output.connected && output.primary)
+                .or_else(|| outputs.iter().find(|output| output.connected))
+                .ok_or_else(|| {
+                    "No connected XRandR output is available to anchor the iPad display."
+                        .to_string()
+                })?;
+            configure_virtual_output(&output_name, &anchor.name, request).await?;
+        }
+
+        let outputs = xrandr_outputs().await?;
+        let output = outputs
             .iter()
-            .find(|output| output.connected && output.primary)
-            .or_else(|| outputs.iter().find(|output| output.connected))
-            .ok_or_else(|| {
-                "No connected XRandR output is available to anchor the iPad display.".to_string()
-            })?;
-        configure_virtual_output(&virtual_output.name, &anchor.name, request).await?;
+            .find(|output| output.name == output_name && output.connected)
+            .ok_or_else(|| format!("XRandR output {output_name} did not become connected."))?;
+
+        return Ok(PreparedCaptureSource {
+            source: xrandr_output_capture_source(output)?,
+            cleanup: None,
+        });
     }
 
-    let outputs = xrandr_outputs().await?;
-    let output = outputs
-        .iter()
-        .find(|output| output.name == virtual_output.name && output.connected)
-        .ok_or_else(|| {
-            format!(
-                "XRandR output {} did not become connected.",
-                virtual_output.name
-            )
-        })?;
+    if xrandr_monitor_objects_available().await {
+        return prepare_xrandr_monitor_capture_source(request, &outputs, screen_size).await;
+    }
 
-    xrandr_output_capture_source(output)
+    Err(
+        "XRandR cannot create a virtual monitor. Use KDE Wayland virtual monitor support or configure an X11 virtual output."
+            .to_string(),
+    )
+}
+
+async fn prepare_xrandr_monitor_capture_source(
+    request: &VirtualDisplayRequest,
+    outputs: &[XrandrOutput],
+    screen_size: (u32, u32),
+) -> Result<PreparedCaptureSource, String> {
+    if request.position != DisplayPosition::Right {
+        return Err("XRandR monitor setup currently supports right-side placement.".to_string());
+    }
+
+    let (x, y, width, height) = right_side_monitor_geometry(outputs, request)?;
+    let framebuffer_width = (x as u32)
+        .checked_add(width)
+        .ok_or_else(|| "Virtual monitor framebuffer width overflowed.".to_string())?;
+    let framebuffer_height = screen_size.1.max(height);
+
+    let _ = run_xrandr(vec![
+        "--delmonitor".to_string(),
+        IPAD_MONITOR_NAME.to_string(),
+    ])
+    .await;
+    run_xrandr(vec![
+        "--fb".to_string(),
+        format!("{framebuffer_width}x{framebuffer_height}"),
+    ])
+    .await?;
+    run_xrandr(vec![
+        "--setmonitor".to_string(),
+        IPAD_MONITOR_NAME.to_string(),
+        monitor_geometry_arg(width, height, x, y),
+        "none".to_string(),
+    ])
+    .await?;
+
+    Ok(PreparedCaptureSource {
+        source: CaptureSource::X11Rectangle {
+            x,
+            y,
+            width,
+            height,
+        },
+        cleanup: Some(CaptureCleanup::XrandrMonitor {
+            name: IPAD_MONITOR_NAME.to_string(),
+            framebuffer_width: screen_size.0,
+            framebuffer_height: screen_size.1,
+        }),
+    })
+}
+
+pub async fn cleanup_capture_source(cleanup: Option<&CaptureCleanup>) {
+    let Some(cleanup) = cleanup else {
+        return;
+    };
+
+    match cleanup {
+        CaptureCleanup::XrandrMonitor {
+            name,
+            framebuffer_width,
+            framebuffer_height,
+        } => {
+            let _ = run_xrandr(vec!["--delmonitor".to_string(), name.clone()]).await;
+            let _ = run_xrandr(vec![
+                "--fb".to_string(),
+                format!("{framebuffer_width}x{framebuffer_height}"),
+            ])
+            .await;
+        }
+    }
+}
+
+fn right_side_monitor_geometry(
+    outputs: &[XrandrOutput],
+    request: &VirtualDisplayRequest,
+) -> Result<(i32, i32, u32, u32), String> {
+    let connected = outputs
+        .iter()
+        .filter(|output| output.connected)
+        .collect::<Vec<_>>();
+    if connected.is_empty() {
+        return Err(
+            "No connected XRandR output is available to anchor the iPad display.".to_string(),
+        );
+    }
+
+    let right_edge = connected
+        .iter()
+        .filter_map(|output| Some(output.x? + output.width? as i32))
+        .max()
+        .ok_or_else(|| "Connected XRandR outputs have no active geometry.".to_string())?;
+
+    Ok((right_edge, 0, request.width, request.height))
+}
+
+fn monitor_geometry_arg(width: u32, height: u32, x: i32, y: i32) -> String {
+    let width_mm = pixels_to_mm(width);
+    let height_mm = pixels_to_mm(height);
+    format!("{width}/{width_mm}x{height}/{height_mm}+{x}+{y}")
+}
+
+fn pixels_to_mm(pixels: u32) -> u32 {
+    ((pixels as f64 / 264.0) * 25.4).round().max(1.0) as u32
+}
+
+async fn xrandr_monitor_objects_available() -> bool {
+    let mut command = Command::new("xrandr");
+    command.arg("--listmonitors");
+    command_output(command, "xrandr")
+        .await
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+async fn xrandr_screen_size() -> Result<(u32, u32), String> {
+    let mut command = Command::new("xrandr");
+    command.arg("--query");
+    let output = command_output(command, "xrandr").await?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+
+    parse_screen_size(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| "Failed to parse current XRandR screen size.".to_string())
+}
+
+fn parse_screen_size(input: &str) -> Option<(u32, u32)> {
+    let line = input.lines().find(|line| line.starts_with("Screen "))?;
+    let mut parts = line.split_whitespace();
+    while let Some(part) = parts.next() {
+        if part == "current" {
+            let width = parts.next()?.trim_end_matches(',').parse().ok()?;
+            parts.next()?;
+            let height = parts.next()?.trim_end_matches(',').parse().ok()?;
+            return Some((width, height));
+        }
+    }
+    None
 }
 
 fn xrandr_output_capture_source(output: &XrandrOutput) -> Result<CaptureSource, String> {
@@ -399,7 +559,7 @@ fn fallback_guidance() -> Vec<String> {
     vec![
         "Use KDE Wayland with a ScreenCast portal that exposes virtual monitor support."
             .to_string(),
-        "On X11, configure a virtual output that appears as VIRTUAL in XRandR.".to_string(),
+        "On X11, use XRandR 1.5 monitor objects or configure a VIRTUAL output.".to_string(),
         "After setup, run the compatibility check again before starting a session.".to_string(),
     ]
 }

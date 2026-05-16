@@ -25,7 +25,7 @@ use tokio::{io::AsyncReadExt, net::TcpListener, sync::Mutex, task::JoinHandle};
 
 use crate::{
     client,
-    display::{CaptureSource, VirtualDisplayRequest},
+    display::{CaptureCleanup, CaptureSource, VirtualDisplayRequest},
     network,
     streaming::{self, Codec, StreamingPlan},
 };
@@ -49,6 +49,7 @@ pub struct PeerSession {
     pub resolution: VirtualDisplayRequest,
     pub codec: Codec,
     pub capture_source: CaptureSource,
+    pub cleanup: Option<CaptureCleanup>,
     pub expires_at: Instant,
     pub expires_at_epoch_ms: u128,
     pub streaming_plan: StreamingPlan,
@@ -56,14 +57,20 @@ pub struct PeerSession {
 
 impl PeerSession {
     pub async fn new(resolution: VirtualDisplayRequest, codec: Codec) -> Result<Self, String> {
-        let capture_source = crate::display::prepare_capture_source(&resolution).await?;
-        Ok(Self::with_capture_source(resolution, codec, capture_source))
+        let prepared = crate::display::prepare_capture_source(&resolution).await?;
+        Ok(Self::with_capture_source(
+            resolution,
+            codec,
+            prepared.source,
+            prepared.cleanup,
+        ))
     }
 
     fn with_capture_source(
         resolution: VirtualDisplayRequest,
         codec: Codec,
         capture_source: CaptureSource,
+        cleanup: Option<CaptureCleanup>,
     ) -> Self {
         let token = generate_token();
         let expires_at = Instant::now() + TOKEN_TTL;
@@ -79,6 +86,7 @@ impl PeerSession {
             resolution,
             codec,
             capture_source,
+            cleanup,
             expires_at,
             expires_at_epoch_ms,
             streaming_plan,
@@ -149,7 +157,9 @@ impl SessionManager {
         if let Some(runtime) = self.runtime.lock().await.take() {
             runtime.handle.abort();
         }
-        self.registry.clear().await;
+        if let Some(session) = self.registry.clear().await {
+            crate::display::cleanup_capture_source(session.cleanup.as_ref()).await;
+        }
     }
 }
 
@@ -163,8 +173,8 @@ impl SessionRegistry {
         *self.active.lock().await = Some(session);
     }
 
-    async fn clear(&self) {
-        *self.active.lock().await = None;
+    async fn clear(&self) -> Option<PeerSession> {
+        self.active.lock().await.take()
     }
 
     async fn get_valid(&self, token: &str) -> Option<PeerSession> {
@@ -423,6 +433,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
+            None,
         );
         session.expires_at = Instant::now() - Duration::from_secs(1);
 
@@ -446,6 +457,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
+            None,
         );
         registry.set(session).await;
 
