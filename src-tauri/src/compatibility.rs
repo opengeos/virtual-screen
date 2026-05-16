@@ -34,8 +34,12 @@ pub async fn run_compatibility_check() -> Result<CompatibilityCheck, String> {
         }
     }
 
-    if session_type == "x11" && !command_exists("xrandr").await {
-        missing_tools.push("xrandr".to_string());
+    if session_type == "x11" {
+        for tool in ["xrandr", "cvt"] {
+            if !command_exists(tool).await {
+                missing_tools.push(tool.to_string());
+            }
+        }
     }
 
     if session_type == "wayland" && !command_exists("gdbus").await {
