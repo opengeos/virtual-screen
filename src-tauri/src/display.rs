@@ -99,6 +99,7 @@ pub async fn detect_display_capability() -> DisplayCapability {
         let has_known_safe_output = outputs.iter().any(XrandrOutput::is_known_virtual);
         let capture_ready = has_known_safe_output
             && command_exists("xrandr").await
+            && command_exists("cvt").await
             && gst_element_exists("ximagesrc").await;
 
         return DisplayCapability {

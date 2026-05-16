@@ -44,6 +44,7 @@ function App() {
   }, [interfaces, selectedInterface]);
 
   const canStartSession = Boolean(selectedInterface) && Boolean(compatibility?.capture_available);
+  const setupMessage = compatibility ? captureSetupMessage(compatibility) : "";
 
   async function refreshStatus() {
     setError("");
@@ -243,9 +244,7 @@ function App() {
         </header>
 
         {!session && selectedInterface && compatibility && !compatibility.capture_available ? (
-          <div className="error">
-            Capture is not ready yet. Install missing components from Readiness, then click Refresh.
-          </div>
+          <div className="error">{setupMessage}</div>
         ) : null}
 
         {error ? <div className="error">{error}</div> : null}
@@ -312,6 +311,18 @@ function StatusRow({ label, value }: { label: string; value: string }) {
       <strong>{value}</strong>
     </div>
   );
+}
+
+function captureSetupMessage(compatibility: CompatibilityCheck) {
+  if (compatibility.missing_tools.length > 0) {
+    return "Capture is not ready yet. Install the missing tools listed in Readiness, then click Refresh.";
+  }
+
+  if (!compatibility.can_create_virtual_display) {
+    return "Capture is not ready yet. Configure an XRandR VIRTUAL output for the extended iPad display, then click Refresh.";
+  }
+
+  return "Capture is not ready yet. Review the Readiness guidance, then click Refresh.";
 }
 
 export default App;
