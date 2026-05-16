@@ -1,0 +1,276 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    process::{Output, Stdio},
+    time::Duration,
+};
+use tokio::process::Command;
+use tokio::time::timeout;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VirtualDisplayRequest {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+    pub position: DisplayPosition,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayPosition {
+    Right,
+    Left,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CaptureSource {
+    PipeWireNode {
+        node_id: u32,
+    },
+    X11Output {
+        name: String,
+    },
+    X11Rectangle {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayBackend {
+    KdeWayland,
+    KdeX11,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisplayCapability {
+    pub backend: DisplayBackend,
+    pub can_create_virtual_display: bool,
+    pub capture_available: bool,
+    pub warnings: Vec<String>,
+    pub fallback_guidance: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XrandrOutput {
+    pub name: String,
+    pub connected: bool,
+    pub primary: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+pub async fn detect_display_capability() -> DisplayCapability {
+    let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let is_kde = desktop.to_lowercase().contains("kde");
+
+    if is_kde && session_type == "wayland" {
+        let supports_virtual = portal_supports_virtual_source().await.unwrap_or(false);
+        return DisplayCapability {
+            backend: DisplayBackend::KdeWayland,
+            can_create_virtual_display: supports_virtual,
+            capture_available: command_exists("qdbus6").await || command_exists("dbus-send").await,
+            warnings: if supports_virtual {
+                Vec::new()
+            } else {
+                vec!["KDE Wayland was detected, but the ScreenCast portal did not advertise virtual monitor support.".to_string()]
+            },
+            fallback_guidance: fallback_guidance(),
+        };
+    }
+
+    if is_kde && session_type == "x11" {
+        let outputs = xrandr_outputs().await.unwrap_or_default();
+        let has_known_safe_output = outputs.iter().any(|output| {
+            !output.connected
+                && (output.name.starts_with("VIRTUAL") || output.name.starts_with("Virtual"))
+        });
+
+        return DisplayCapability {
+            backend: DisplayBackend::KdeX11,
+            can_create_virtual_display: has_known_safe_output,
+            capture_available: command_exists("xrandr").await
+                && gst_element_exists("ximagesrc").await,
+            warnings: if has_known_safe_output {
+                Vec::new()
+            } else {
+                vec![
+                    "KDE X11 was detected, but XRandR did not expose a known-safe virtual output."
+                        .to_string(),
+                ]
+            },
+            fallback_guidance: fallback_guidance(),
+        };
+    }
+
+    DisplayCapability {
+        backend: DisplayBackend::Unsupported,
+        can_create_virtual_display: false,
+        capture_available: false,
+        warnings: vec!["Virtual Screen MVP currently targets KDE on X11 or Wayland.".to_string()],
+        fallback_guidance: fallback_guidance(),
+    }
+}
+
+pub async fn xrandr_outputs() -> Result<Vec<XrandrOutput>, String> {
+    let mut command = Command::new("xrandr");
+    command.arg("--query");
+    let output = command_output(command, "xrandr").await?;
+
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+
+    Ok(parse_xrandr_outputs(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+pub fn parse_xrandr_outputs(input: &str) -> Vec<XrandrOutput> {
+    input
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let name = parts.next()?;
+            let status = parts.next()?;
+            if status != "connected" && status != "disconnected" {
+                return None;
+            }
+
+            let mut output = XrandrOutput {
+                name: name.to_string(),
+                connected: status == "connected",
+                primary: false,
+                width: None,
+                height: None,
+                x: None,
+                y: None,
+            };
+
+            for part in parts {
+                if part == "primary" {
+                    output.primary = true;
+                    continue;
+                }
+
+                if let Some((width, height, x, y)) = parse_geometry(part) {
+                    output.width = Some(width);
+                    output.height = Some(height);
+                    output.x = Some(x);
+                    output.y = Some(y);
+                }
+            }
+
+            Some(output)
+        })
+        .collect()
+}
+
+fn parse_geometry(value: &str) -> Option<(u32, u32, i32, i32)> {
+    let mut sections = value.split(['x', '+']);
+    let width = sections.next()?.parse().ok()?;
+    let height = sections.next()?.parse().ok()?;
+    let x = sections.next()?.parse().ok()?;
+    let y = sections.next()?.parse().ok()?;
+    Some((width, height, x, y))
+}
+
+async fn portal_supports_virtual_source() -> Result<bool, String> {
+    let mut command = Command::new("gdbus");
+    command.args([
+        "call",
+        "--session",
+        "--dest",
+        "org.freedesktop.portal.Desktop",
+        "--object-path",
+        "/org/freedesktop/portal/desktop",
+        "--method",
+        "org.freedesktop.DBus.Properties.Get",
+        "org.freedesktop.portal.ScreenCast",
+        "AvailableSourceTypes",
+    ]);
+    let output = command_output(command, "gdbus").await?;
+
+    if !output.status.success() {
+        return Ok(false);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout.contains("uint32 4")
+        || stdout.contains("uint32 5")
+        || stdout.contains("uint32 6")
+        || stdout.contains("uint32 7"))
+}
+
+async fn command_exists(command: &str) -> bool {
+    let mut check = Command::new("sh");
+    check
+        .arg("-c")
+        .arg(format!("command -v {command} >/dev/null 2>&1"));
+    quiet_status_success(check).await
+}
+
+async fn gst_element_exists(element: &str) -> bool {
+    let mut command = Command::new("gst-inspect-1.0");
+    command.arg("--exists").arg(element);
+    quiet_status_success(command).await
+}
+
+async fn command_output(mut command: Command, label: &str) -> Result<Output, String> {
+    command.kill_on_drop(true);
+    timeout(COMMAND_TIMEOUT, command.output())
+        .await
+        .map_err(|_| format!("{label} timed out"))?
+        .map_err(|err| format!("failed to run {label}: {err}"))
+}
+
+async fn quiet_status_success(mut command: Command) -> bool {
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    timeout(COMMAND_TIMEOUT, command.status())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|status| status.success())
+}
+
+fn fallback_guidance() -> Vec<String> {
+    vec![
+        "Use KDE Wayland with a ScreenCast portal that exposes virtual monitor support."
+            .to_string(),
+        "On X11, attach an HDMI dummy plug or configure a virtual output that appears in XRandR."
+            .to_string(),
+        "After setup, run the compatibility check again before starting a session.".to_string(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_xrandr_connected_output() {
+        let outputs = parse_xrandr_outputs(
+            "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384\nHDMI-1 connected primary 1920x1080+0+0 normal\nVIRTUAL1 disconnected normal\n",
+        );
+
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].name, "HDMI-1");
+        assert!(outputs[0].primary);
+        assert_eq!(outputs[0].width, Some(1920));
+        assert_eq!(outputs[0].height, Some(1080));
+        assert_eq!(outputs[1].name, "VIRTUAL1");
+        assert!(!outputs[1].connected);
+    }
+}

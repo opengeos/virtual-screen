@@ -1,0 +1,28 @@
+repos:
+  - repo: local
+    hooks:
+      - id: frontend-lint
+        name: frontend lint
+        entry: pnpm lint
+        language: system
+        pass_filenames: false
+      - id: frontend-test
+        name: frontend test
+        entry: pnpm test
+        language: system
+        pass_filenames: false
+      - id: rust-fmt
+        name: rust fmt
+        entry: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+        language: system
+        pass_filenames: false
+      - id: rust-test
+        name: rust test
+        entry: cargo test --manifest-path src-tauri/Cargo.toml
+        language: system
+        pass_filenames: false
+      - id: rust-clippy
+        name: rust clippy
+        entry: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+        language: system
+        pass_filenames: false

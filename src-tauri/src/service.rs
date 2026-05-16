@@ -1,0 +1,361 @@
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, State as AxumState,
+    },
+    http::StatusCode,
+    response::{Html, IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use rand::{distributions::Alphanumeric, Rng};
+use serde::{Deserialize, Serialize};
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+
+use crate::{
+    client,
+    display::{CaptureSource, VirtualDisplayRequest},
+    network,
+    streaming::{self, Codec, StreamingPlan},
+};
+
+const TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    pub token: String,
+    pub url: String,
+    pub bind_addr: IpAddr,
+    pub port: u16,
+    pub expires_at_epoch_ms: u128,
+    pub codec: String,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerSession {
+    pub token: String,
+    pub resolution: VirtualDisplayRequest,
+    pub codec: Codec,
+    pub expires_at: Instant,
+    pub expires_at_epoch_ms: u128,
+    pub streaming_plan: StreamingPlan,
+}
+
+impl PeerSession {
+    pub fn new(resolution: VirtualDisplayRequest, codec: Codec) -> Self {
+        let token = generate_token();
+        let expires_at = Instant::now() + TOKEN_TTL;
+        let expires_at_epoch_ms = SystemTime::now()
+            .checked_add(TOKEN_TTL)
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis())
+            .unwrap_or_default();
+        let source = CaptureSource::X11Rectangle {
+            x: 0,
+            y: 0,
+            width: resolution.width,
+            height: resolution.height,
+        };
+        let streaming_plan = streaming::plan_pipeline(&source, &resolution, codec);
+
+        Self {
+            token,
+            resolution,
+            codec,
+            expires_at,
+            expires_at_epoch_ms,
+            streaming_plan,
+        }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires_at
+    }
+}
+
+#[derive(Default)]
+pub struct SessionManager {
+    registry: Arc<SessionRegistry>,
+    runtime: Mutex<Option<ServiceRuntime>>,
+}
+
+struct ServiceRuntime {
+    handle: JoinHandle<()>,
+}
+
+impl SessionManager {
+    pub async fn start(
+        &self,
+        interface_name: Option<&str>,
+        peer_session: PeerSession,
+    ) -> Result<SessionInfo, String> {
+        self.stop().await;
+
+        let interfaces = network::list_network_interfaces()?;
+        let bind_addr = network::select_bind_address(&interfaces, interface_name)?;
+        let listener = TcpListener::bind(SocketAddr::new(bind_addr, 0))
+            .await
+            .map_err(|err| format!("failed to bind local server: {err}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| format!("failed to read local server address: {err}"))?
+            .port();
+
+        self.registry.set(peer_session.clone()).await;
+        let app = router(self.registry.clone());
+        let handle = tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, app).await {
+                eprintln!("Virtual Screen local service stopped with error: {err}");
+            }
+        });
+
+        let url = format!(
+            "http://{}:{}/client/{}",
+            network::format_url_host(bind_addr),
+            port,
+            peer_session.token
+        );
+        *self.runtime.lock().await = Some(ServiceRuntime { handle });
+
+        Ok(SessionInfo {
+            token: peer_session.token,
+            url,
+            bind_addr,
+            port,
+            expires_at_epoch_ms: peer_session.expires_at_epoch_ms,
+            codec: peer_session.codec.as_str().to_string(),
+            bitrate_kbps: peer_session.streaming_plan.bitrate_kbps,
+        })
+    }
+
+    pub async fn stop(&self) {
+        if let Some(runtime) = self.runtime.lock().await.take() {
+            runtime.handle.abort();
+        }
+        self.registry.clear().await;
+    }
+}
+
+#[derive(Default)]
+struct SessionRegistry {
+    active: Mutex<Option<PeerSession>>,
+}
+
+impl SessionRegistry {
+    async fn set(&self, session: PeerSession) {
+        *self.active.lock().await = Some(session);
+    }
+
+    async fn clear(&self) {
+        *self.active.lock().await = None;
+    }
+
+    async fn get_valid(&self, token: &str) -> Option<PeerSession> {
+        let active = self.active.lock().await;
+        active
+            .as_ref()
+            .filter(|session| session.token == token && !session.is_expired())
+            .cloned()
+    }
+}
+
+fn router(registry: Arc<SessionRegistry>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/client/:token", get(client_handler))
+        .route("/signal/:token", get(signal_handler))
+        .with_state(registry)
+}
+
+async fn health(AxumState(registry): AxumState<Arc<SessionRegistry>>) -> Json<HealthResponse> {
+    let active = registry.active.lock().await;
+    Json(HealthResponse {
+        ok: true,
+        active_session: active.as_ref().is_some_and(|session| !session.is_expired()),
+    })
+}
+
+async fn client_handler(
+    Path(token): Path<String>,
+    AxumState(registry): AxumState<Arc<SessionRegistry>>,
+) -> Response {
+    if registry.get_valid(&token).await.is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    Html(client::client_html()).into_response()
+}
+
+async fn signal_handler(
+    Path(token): Path<String>,
+    ws: WebSocketUpgrade,
+    AxumState(registry): AxumState<Arc<SessionRegistry>>,
+) -> Response {
+    let Some(session) = registry.get_valid(&token).await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+
+    ws.on_upgrade(move |socket| handle_socket(socket, session))
+}
+
+async fn handle_socket(mut socket: WebSocket, session: PeerSession) {
+    let _ = send_status(
+        &mut socket,
+        format!(
+            "Paired. Planned {} stream at {}x{} {} fps.",
+            session.codec.as_str(),
+            session.resolution.width,
+            session.resolution.height,
+            session.resolution.refresh_rate
+        ),
+    )
+    .await;
+
+    let _ = send_json(
+        &mut socket,
+        &ServerSignal::Session {
+            codec: session.codec.as_str().to_string(),
+            bitrate_kbps: session.streaming_plan.bitrate_kbps,
+            pipeline: session.streaming_plan.pipeline.clone(),
+        },
+    )
+    .await;
+
+    while let Some(Ok(message)) = socket.recv().await {
+        match message {
+            Message::Text(text) => {
+                let parsed = serde_json::from_str::<ClientSignal>(&text);
+                match parsed {
+                    Ok(ClientSignal::ViewerReady { user_agent }) => {
+                        let viewer = user_agent.unwrap_or_else(|| "unknown viewer".to_string());
+                        let _ = send_status(
+                            &mut socket,
+                            format!("Viewer ready from {viewer}. Media sender pending."),
+                        )
+                        .await;
+                    }
+                    Ok(ClientSignal::Offer { sdp }) => {
+                        let _ = send_status(
+                            &mut socket,
+                            format!(
+                                "Offer received ({} bytes). GStreamer WebRTC sender is not attached yet.",
+                                sdp.len()
+                            ),
+                        )
+                        .await;
+                    }
+                    Ok(ClientSignal::IceCandidate { candidate }) => {
+                        let _ = candidate;
+                    }
+                    Err(err) => {
+                        let _ =
+                            send_status(&mut socket, format!("Invalid signaling message: {err}"))
+                                .await;
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+}
+
+async fn send_status(socket: &mut WebSocket, message: String) -> Result<(), axum::Error> {
+    send_json(socket, &ServerSignal::Status { message }).await
+}
+
+async fn send_json(socket: &mut WebSocket, signal: &ServerSignal) -> Result<(), axum::Error> {
+    socket
+        .send(Message::Text(
+            serde_json::to_string(signal).unwrap_or_else(|_| "{}".to_string()),
+        ))
+        .await
+}
+
+fn generate_token() -> String {
+    rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(32)
+        .map(char::from)
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    ok: bool,
+    active_session: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum ClientSignal {
+    ViewerReady {
+        #[serde(rename = "userAgent")]
+        user_agent: Option<String>,
+    },
+    Offer {
+        sdp: String,
+    },
+    IceCandidate {
+        candidate: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum ServerSignal {
+    Status {
+        message: String,
+    },
+    Session {
+        codec: String,
+        bitrate_kbps: u32,
+        pipeline: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::DisplayPosition;
+
+    #[test]
+    fn token_expires() {
+        let mut session = PeerSession::new(
+            VirtualDisplayRequest {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60,
+                position: DisplayPosition::Right,
+            },
+            Codec::Vp8,
+        );
+        session.expires_at = Instant::now() - Duration::from_secs(1);
+
+        assert!(session.is_expired());
+    }
+
+    #[tokio::test]
+    async fn registry_rejects_wrong_token() {
+        let registry = SessionRegistry::default();
+        let session = PeerSession::new(
+            VirtualDisplayRequest {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60,
+                position: DisplayPosition::Right,
+            },
+            Codec::H264,
+        );
+        registry.set(session).await;
+
+        assert!(registry.get_valid("wrong").await.is_none());
+    }
+}

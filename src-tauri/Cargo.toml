@@ -1,0 +1,21 @@
+[package]
+name = "virtual-screen"
+version = "0.1.0"
+description = "Use an iPad as a browser-based second screen for KDE Linux."
+authors = ["giswqs"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+if-addrs = "0.13"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+[features]
+default = []

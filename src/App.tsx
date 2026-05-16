@@ -1,0 +1,317 @@
+import { useEffect, useMemo, useState } from "react";
+import QRCode from "qrcode";
+import {
+  Activity,
+  CheckCircle2,
+  MonitorUp,
+  Play,
+  RefreshCw,
+  Square,
+  Wifi,
+} from "lucide-react";
+import {
+  CompatibilityCheck,
+  FrameRate,
+  NetworkInterface,
+  ResolutionPreset,
+  SessionInfo,
+  listNetworkInterfaces,
+  runCompatibilityCheck,
+  startSession,
+  stopSession,
+} from "./tauri";
+import { buildResolutionRequest, resolutionPresets } from "./presets";
+
+const LOCALHOST_INTERFACE: NetworkInterface = {
+  name: "localhost",
+  address: "127.0.0.1",
+  is_loopback: true,
+};
+
+function App() {
+  const [interfaces, setInterfaces] = useState<NetworkInterface[]>([LOCALHOST_INTERFACE]);
+  const [selectedInterface, setSelectedInterface] = useState<string>(LOCALHOST_INTERFACE.name);
+  const [compatibility, setCompatibility] = useState<CompatibilityCheck | null>(null);
+  const [session, setSession] = useState<SessionInfo | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string>("");
+  const [resolution, setResolution] = useState<ResolutionPreset>("ipad_11");
+  const [frameRate, setFrameRate] = useState<FrameRate>(60);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>("");
+
+  const selectedAddress = useMemo(() => {
+    return interfaces.find((item) => item.name === selectedInterface)?.address ?? "";
+  }, [interfaces, selectedInterface]);
+
+  const canStartSession = Boolean(selectedInterface) && Boolean(compatibility?.capture_available);
+
+  async function refreshStatus() {
+    setError("");
+    const errors: string[] = [];
+
+    const networkResult = await listNetworkInterfaces().catch((reason) => {
+      errors.push(`Network check failed: ${String(reason)}`);
+      return null;
+    });
+
+    if (networkResult) {
+      applyNetworkInterfaces(networkResult);
+      if (networkResult.length === 0) {
+        errors.push("Network check returned no interfaces. Using localhost fallback.");
+      }
+    }
+
+    const compatibilityResult = await runCompatibilityCheck().catch((reason) => {
+      errors.push(`Compatibility check failed: ${String(reason)}`);
+      return null;
+    });
+
+    if (compatibilityResult) {
+      setCompatibility(compatibilityResult);
+    } else {
+      setCompatibility(null);
+    }
+
+    if (errors.length) {
+      setError(errors.join(" | "));
+    }
+  }
+
+  function applyNetworkInterfaces(nextInterfaces: NetworkInterface[]) {
+    const usableInterfaces = nextInterfaces.length > 0 ? nextInterfaces : [LOCALHOST_INTERFACE];
+
+    setInterfaces(usableInterfaces);
+    setSelectedInterface((current) => {
+      if (current && usableInterfaces.some((item) => item.name === current)) {
+        return current;
+      }
+      const firstLan = usableInterfaces.find((item) => !item.is_loopback);
+      return firstLan?.name ?? usableInterfaces[0].name;
+    });
+  }
+
+  useEffect(() => {
+    refreshStatus().catch((err) => setError(String(err)));
+  }, []);
+
+  useEffect(() => {
+    if (!session) {
+      setQrDataUrl("");
+      return;
+    }
+    QRCode.toDataURL(session.url, {
+      margin: 1,
+      width: 220,
+      color: {
+        dark: "#111827",
+        light: "#ffffff",
+      },
+    })
+      .then(setQrDataUrl)
+      .catch((err) => setError(String(err)));
+  }, [session]);
+
+  async function handleStart() {
+    setBusy(true);
+    setError("");
+    try {
+      const nextSession = await startSession({
+        interface_name: selectedInterface || null,
+        codec: compatibility?.h264_available ? "h264" : "vp8",
+        resolution: buildResolutionRequest(resolution, frameRate),
+      });
+      setSession(nextSession);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStop() {
+    setBusy(true);
+    setError("");
+    try {
+      await stopSession();
+      setSession(null);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <MonitorUp size={28} />
+          <div>
+            <h1>Virtual Screen</h1>
+            <p>KDE iPad second screen</p>
+          </div>
+        </div>
+
+        <section className="panel">
+          <div className="panel-heading">
+            <Wifi size={18} />
+            <h2>Connection</h2>
+          </div>
+          <label>
+            Network
+            <select
+              value={selectedInterface}
+              onChange={(event) => setSelectedInterface(event.target.value)}
+              disabled={Boolean(session)}
+            >
+              {interfaces.map((item) => (
+                <option key={`${item.name}-${item.address}`} value={item.name}>
+                  {item.name} · {item.address}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Resolution
+            <select
+              value={resolution}
+              onChange={(event) => setResolution(event.target.value as ResolutionPreset)}
+              disabled={Boolean(session)}
+            >
+              {Object.entries(resolutionPresets).map(([key, preset]) => (
+                <option key={key} value={key}>
+                  {preset.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Frame rate
+            <select
+              value={frameRate}
+              onChange={(event) => setFrameRate(Number(event.target.value) as FrameRate)}
+              disabled={Boolean(session)}
+            >
+              <option value={60}>60 fps</option>
+              <option value={30}>30 fps</option>
+            </select>
+          </label>
+        </section>
+
+        <section className="panel">
+          <div className="panel-heading">
+            <Activity size={18} />
+            <h2>Compatibility</h2>
+          </div>
+          <StatusRow label="Session" value={compatibility?.session_type ?? "Unknown"} />
+          <StatusRow label="Desktop" value={compatibility?.desktop ?? "Unknown"} />
+          <StatusRow label="Backend" value={compatibility?.backend ?? "Unknown"} />
+          <StatusRow
+            label="Capture"
+            value={compatibility?.capture_available ? "Ready" : "Needs setup"}
+          />
+          <StatusRow
+            label="Virtual display"
+            value={compatibility?.can_create_virtual_display ? "Automatic" : "Guided"}
+          />
+        </section>
+      </aside>
+
+      <section className="workspace">
+        <header className="toolbar">
+          <div>
+            <p className="eyebrow">Host</p>
+            <h2>{selectedAddress || "No network selected"}</h2>
+          </div>
+          <div className="actions">
+            <button className="secondary" onClick={() => refreshStatus()} disabled={busy}>
+              <RefreshCw size={16} />
+              Refresh
+            </button>
+            {session ? (
+              <button className="danger" onClick={handleStop} disabled={busy}>
+                <Square size={16} />
+                Stop
+              </button>
+            ) : (
+              <button onClick={handleStart} disabled={busy || !canStartSession}>
+                <Play size={16} />
+                Start
+              </button>
+            )}
+          </div>
+        </header>
+
+        {!session && selectedInterface && compatibility && !compatibility.capture_available ? (
+          <div className="error">
+            Capture is not ready yet. Install missing components from Readiness, then click Refresh.
+          </div>
+        ) : null}
+
+        {error ? <div className="error">{error}</div> : null}
+
+        <div className="session-grid">
+          <section className="pairing">
+            <div>
+              <p className="eyebrow">iPad</p>
+              <h2>{session ? "Scan to connect" : "Start a session"}</h2>
+              <p>
+                Open the link in Safari on the iPad. The token expires automatically and
+                accepts one active viewer.
+              </p>
+            </div>
+            <div className="qr-frame">
+              {qrDataUrl ? (
+                <img src={qrDataUrl} alt="Pairing QR code" />
+              ) : (
+                <MonitorUp size={64} />
+              )}
+            </div>
+            {session ? <code>{session.url}</code> : null}
+          </section>
+
+          <section className="readiness">
+            <div className="panel-heading">
+              <CheckCircle2 size={18} />
+              <h2>Readiness</h2>
+            </div>
+            {compatibility?.warnings.map((warning) => (
+              <p className="warning" key={warning}>
+                {warning}
+              </p>
+            ))}
+            {compatibility?.missing_tools.length ? (
+              <div>
+                <h3>Missing tools</h3>
+                <ul>
+                  {compatibility.missing_tools.map((tool) => (
+                    <li key={tool}>{tool}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            <div>
+              <h3>Fallback setup</h3>
+              <ul>
+                {(compatibility?.fallback_guidance ?? []).map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function StatusRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="status-row">
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+export default App;
