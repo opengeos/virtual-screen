@@ -38,6 +38,8 @@ pub enum CaptureSource {
         y: i32,
         width: u32,
         height: u32,
+        framebuffer_width: u32,
+        framebuffer_height: u32,
     },
 }
 
@@ -184,7 +186,7 @@ async fn prepare_x11_capture_source(
             .ok_or_else(|| format!("XRandR output {output_name} did not become connected."))?;
 
         return Ok(PreparedCaptureSource {
-            source: xrandr_output_capture_source(output)?,
+            source: xrandr_output_capture_source(output, screen_size)?,
             cleanup: None,
         });
     }
@@ -238,6 +240,8 @@ async fn prepare_xrandr_monitor_capture_source(
             y,
             width,
             height,
+            framebuffer_width,
+            framebuffer_height,
         },
         cleanup: Some(CaptureCleanup::XrandrMonitor {
             name: IPAD_MONITOR_NAME.to_string(),
@@ -336,7 +340,10 @@ fn parse_screen_size(input: &str) -> Option<(u32, u32)> {
     None
 }
 
-fn xrandr_output_capture_source(output: &XrandrOutput) -> Result<CaptureSource, String> {
+fn xrandr_output_capture_source(
+    output: &XrandrOutput,
+    screen_size: (u32, u32),
+) -> Result<CaptureSource, String> {
     let (Some(x), Some(y), Some(width), Some(height)) =
         (output.x, output.y, output.width, output.height)
     else {
@@ -351,6 +358,8 @@ fn xrandr_output_capture_source(output: &XrandrOutput) -> Result<CaptureSource, 
         y,
         width,
         height,
+        framebuffer_width: screen_size.0,
+        framebuffer_height: screen_size.1,
     })
 }
 
@@ -597,15 +606,18 @@ mod tests {
 
     #[test]
     fn builds_capture_source_from_xrandr_geometry() {
-        let source = xrandr_output_capture_source(&XrandrOutput {
-            name: "VIRTUAL1".to_string(),
-            connected: true,
-            primary: false,
-            width: Some(2388),
-            height: Some(1668),
-            x: Some(1920),
-            y: Some(0),
-        })
+        let source = xrandr_output_capture_source(
+            &XrandrOutput {
+                name: "VIRTUAL1".to_string(),
+                connected: true,
+                primary: false,
+                width: Some(2388),
+                height: Some(1668),
+                x: Some(1920),
+                y: Some(0),
+            },
+            (4308, 1668),
+        )
         .expect("active output should produce a capture source");
 
         assert_eq!(
@@ -615,6 +627,8 @@ mod tests {
                 y: 0,
                 width: 2388,
                 height: 1668,
+                framebuffer_width: 4308,
+                framebuffer_height: 1668,
             }
         );
     }

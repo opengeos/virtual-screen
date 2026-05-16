@@ -85,11 +85,19 @@ pub fn plan_pipeline(
             y,
             width,
             height,
+            framebuffer_width,
+            framebuffer_height,
         } => {
+            let (right, bottom) = crop_edges(
+                *x,
+                *y,
+                *width,
+                *height,
+                *framebuffer_width,
+                *framebuffer_height,
+            );
             format!(
-                "ximagesrc display-name=:0 startx={x} starty={y} endx={} endy={} use-damage=0",
-                x + *width as i32,
-                y + *height as i32
+                "ximagesrc display-name=:0 use-damage=0 ! videocrop left={x} top={y} right={right} bottom={bottom}"
             )
         }
     };
@@ -131,10 +139,12 @@ pub fn mjpeg_pipeline(
             y,
             width,
             height,
+            framebuffer_width,
+            framebuffer_height,
         } => format!(
-            "ximagesrc display-name=:0 startx={x} starty={y} endx={} endy={} use-damage=0",
-            x + *width as i32,
-            y + *height as i32
+            "ximagesrc display-name=:0 use-damage=0 ! videocrop left={x} top={y} right={} bottom={}",
+            crop_right(*x, *width, *framebuffer_width),
+            crop_bottom(*y, *height, *framebuffer_height)
         ),
         CaptureSource::X11Output { name } => {
             format!("ximagesrc display-name=:0 xid-name={name} use-damage=0")
@@ -151,6 +161,32 @@ pub fn mjpeg_pipeline(
         "{source_fragment} ! videoconvert ! videoscale ! video/x-raw,width={},height={},framerate={frame_rate}/1 ! jpegenc quality=75 ! multipartmux boundary=frame ! fdsink fd=1",
         request.width, request.height
     ))
+}
+
+fn crop_edges(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    framebuffer_width: u32,
+    framebuffer_height: u32,
+) -> (u32, u32) {
+    (
+        crop_right(x, width, framebuffer_width),
+        crop_bottom(y, height, framebuffer_height),
+    )
+}
+
+fn crop_right(x: i32, width: u32, framebuffer_width: u32) -> u32 {
+    framebuffer_width
+        .saturating_sub(x.max(0) as u32)
+        .saturating_sub(width)
+}
+
+fn crop_bottom(y: i32, height: u32, framebuffer_height: u32) -> u32 {
+    framebuffer_height
+        .saturating_sub(y.max(0) as u32)
+        .saturating_sub(height)
 }
 
 pub fn mjpeg_command(
@@ -201,14 +237,41 @@ mod tests {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                framebuffer_width: 1920,
+                framebuffer_height: 1080,
             },
             &request,
         )
         .expect("X11 rectangle should produce an MJPEG pipeline");
 
         assert!(pipeline.contains("ximagesrc"));
+        assert!(pipeline.contains("videocrop left=0 top=0 right=0 bottom=0"));
         assert!(pipeline.contains("jpegenc quality=75"));
         assert!(pipeline.contains("multipartmux boundary=frame"));
         assert!(pipeline.contains("framerate=30/1"));
+    }
+
+    #[test]
+    fn crops_x11_rectangle_from_framebuffer() {
+        let request = VirtualDisplayRequest {
+            width: 2388,
+            height: 1668,
+            refresh_rate: 60,
+            position: DisplayPosition::Right,
+        };
+        let pipeline = mjpeg_pipeline(
+            &CaptureSource::X11Rectangle {
+                x: 6400,
+                y: 0,
+                width: 2388,
+                height: 1668,
+                framebuffer_width: 8788,
+                framebuffer_height: 1668,
+            },
+            &request,
+        )
+        .expect("X11 rectangle should produce an MJPEG pipeline");
+
+        assert!(pipeline.contains("videocrop left=6400 top=0 right=0 bottom=0"));
     }
 }

@@ -432,6 +432,8 @@ mod tests {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                framebuffer_width: 1920,
+                framebuffer_height: 1080,
             },
             None,
         );
@@ -456,6 +458,8 @@ mod tests {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                framebuffer_width: 1920,
+                framebuffer_height: 1080,
             },
             None,
         );
