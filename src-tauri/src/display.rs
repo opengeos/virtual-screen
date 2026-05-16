@@ -6,7 +6,7 @@ use std::{
 use tokio::process::Command;
 use tokio::time::timeout;
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const IPAD_MONITOR_NAME: &str = "VirtualScreen-iPad";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
