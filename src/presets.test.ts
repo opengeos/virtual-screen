@@ -10,4 +10,13 @@ describe("buildResolutionRequest", () => {
       position: "right",
     });
   });
+
+  it("maps the fast preset to a low-bandwidth request", () => {
+    expect(buildResolutionRequest("720p", 15)).toEqual({
+      width: 1280,
+      height: 720,
+      refresh_rate: 15,
+      position: "right",
+    });
+  });
 });

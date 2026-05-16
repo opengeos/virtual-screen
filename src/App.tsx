@@ -34,8 +34,8 @@ function App() {
   const [compatibility, setCompatibility] = useState<CompatibilityCheck | null>(null);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
-  const [resolution, setResolution] = useState<ResolutionPreset>("ipad_11");
-  const [frameRate, setFrameRate] = useState<FrameRate>(60);
+  const [resolution, setResolution] = useState<ResolutionPreset>("720p");
+  const [frameRate, setFrameRate] = useState<FrameRate>(15);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>("");
 
@@ -193,8 +193,9 @@ function App() {
               onChange={(event) => setFrameRate(Number(event.target.value) as FrameRate)}
               disabled={Boolean(session)}
             >
-              <option value={60}>60 fps</option>
+              <option value={15}>15 fps</option>
               <option value={30}>30 fps</option>
+              <option value={60}>60 fps</option>
             </select>
           </label>
         </section>
@@ -212,8 +213,8 @@ function App() {
             value={compatibility?.capture_available ? "Ready" : "Needs setup"}
           />
           <StatusRow
-            label="Virtual display"
-            value={compatibility?.can_create_virtual_display ? "Automatic" : "Guided"}
+            label="Display target"
+            value={compatibility?.can_create_virtual_display ? "Ready" : "Guided"}
           />
         </section>
       </aside>
@@ -319,7 +320,7 @@ function captureSetupMessage(compatibility: CompatibilityCheck) {
   }
 
   if (!compatibility.can_create_virtual_display) {
-    return "Capture is not ready yet. Configure a renderable XRandR VIRTUAL output for the extended iPad display, then click Refresh.";
+    return "Capture is not ready yet. Connect a headless HDMI dongle, configure a renderable XRandR VIRTUAL output, then click Refresh.";
   }
 
   return "Capture is not ready yet. Review the Readiness guidance, then click Refresh.";

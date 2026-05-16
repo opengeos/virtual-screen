@@ -158,7 +158,7 @@ pub fn mjpeg_pipeline(
     let frame_rate = request.refresh_rate.min(30);
 
     Ok(format!(
-        "{source_fragment} ! videoconvert ! videoscale ! video/x-raw,width={},height={},framerate={frame_rate}/1 ! jpegenc quality=75 ! multipartmux boundary=frame ! fdsink fd=1",
+        "{source_fragment} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true max-rate={frame_rate} ! videoconvert ! videoscale ! video/x-raw,width={},height={},framerate={frame_rate}/1 ! jpegenc idct-method=ifast quality=55 ! multipartmux boundary=frame ! fdsink fd=1",
         request.width, request.height
     ))
 }
@@ -246,7 +246,9 @@ mod tests {
 
         assert!(pipeline.contains("ximagesrc"));
         assert!(pipeline.contains("videocrop left=0 top=0 right=0 bottom=0"));
-        assert!(pipeline.contains("jpegenc quality=75"));
+        assert!(pipeline.contains("queue max-size-buffers=1"));
+        assert!(pipeline.contains("videorate drop-only=true max-rate=30"));
+        assert!(pipeline.contains("jpegenc idct-method=ifast quality=55"));
         assert!(pipeline.contains("multipartmux boundary=frame"));
         assert!(pipeline.contains("framerate=30/1"));
     }

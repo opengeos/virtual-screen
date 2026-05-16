@@ -4,9 +4,10 @@ export const resolutionPresets: Record<
   ResolutionPreset,
   { label: string; width: number; height: number }
 > = {
+  "720p": { label: "1280 x 720 (fast)", width: 1280, height: 720 },
+  "1080p": { label: "1920 x 1080", width: 1920, height: 1080 },
   ipad_11: { label: "iPad 11 in", width: 2388, height: 1668 },
   ipad_13: { label: "iPad 13 in", width: 2752, height: 2064 },
-  "1080p": { label: "1920 x 1080", width: 1920, height: 1080 },
 };
 
 export function buildResolutionRequest(

@@ -78,6 +78,10 @@ impl XrandrOutput {
     pub fn is_known_virtual(&self) -> bool {
         self.name.starts_with("VIRTUAL") || self.name.starts_with("Virtual")
     }
+
+    pub fn is_connected_secondary(&self) -> bool {
+        self.connected && !self.primary
+    }
 }
 
 pub async fn detect_display_capability() -> DisplayCapability {
@@ -103,19 +107,26 @@ pub async fn detect_display_capability() -> DisplayCapability {
     if is_kde && session_type == "x11" {
         let outputs = xrandr_outputs().await.unwrap_or_default();
         let has_virtual_output = outputs.iter().any(XrandrOutput::is_known_virtual);
-        let capture_ready = has_virtual_output
+        let secondary_output = connected_secondary_output(&outputs);
+        let has_capture_target = has_virtual_output || secondary_output.is_some();
+        let capture_ready = has_capture_target
             && command_exists("xrandr").await
             && gst_element_exists("ximagesrc").await;
 
         return DisplayCapability {
             backend: DisplayBackend::KdeX11,
-            can_create_virtual_display: has_virtual_output,
+            can_create_virtual_display: has_capture_target,
             capture_available: capture_ready,
             warnings: if has_virtual_output {
                 Vec::new()
+            } else if let Some(output) = secondary_output {
+                vec![format!(
+                    "Using connected secondary XRandR output {} as the iPad display target.",
+                    output.name
+                )]
             } else {
                 vec![
-                    "KDE X11 was detected, but XRandR did not expose a renderable VIRTUAL output for extension."
+                    "KDE X11 was detected, but XRandR did not expose a VIRTUAL output or connected secondary output for capture."
                         .to_string(),
                 ]
             },
@@ -176,10 +187,22 @@ async fn prepare_x11_capture_source(
         });
     }
 
+    if let Some(output) = connected_secondary_output(&outputs) {
+        return Ok(PreparedCaptureSource {
+            source: xrandr_output_capture_source(output, screen_size)?,
+        });
+    }
+
     Err(
-        "XRandR did not expose a renderable VIRTUAL output. Use KDE Wayland virtual monitor support or configure an X11 virtual output."
+        "XRandR did not expose a VIRTUAL output or connected secondary output. Use a headless HDMI dongle, KDE Wayland virtual monitor support, or configure an X11 virtual output."
             .to_string(),
     )
+}
+
+fn connected_secondary_output(outputs: &[XrandrOutput]) -> Option<&XrandrOutput> {
+    outputs
+        .iter()
+        .find(|output| output.is_connected_secondary() && !output.is_known_virtual())
 }
 
 async fn xrandr_screen_size() -> Result<(u32, u32), String> {
@@ -458,6 +481,24 @@ mod tests {
         assert_eq!(outputs[0].height, Some(1080));
         assert_eq!(outputs[1].name, "VIRTUAL1");
         assert!(!outputs[1].connected);
+    }
+
+    #[test]
+    fn selects_connected_secondary_output() {
+        let outputs = parse_xrandr_outputs(
+            "Screen 0: minimum 320 x 200, current 3840 x 1200, maximum 16384 x 16384\n\
+             eDP-1 connected primary 1920x1200+0+0 normal\n\
+             HDMI-1 connected 1920x1080+1920+0 normal\n\
+             DP-1 disconnected normal\n",
+        );
+
+        let output = connected_secondary_output(&outputs).expect("secondary output should exist");
+
+        assert_eq!(output.name, "HDMI-1");
+        assert_eq!(output.width, Some(1920));
+        assert_eq!(output.height, Some(1080));
+        assert_eq!(output.x, Some(1920));
+        assert_eq!(output.y, Some(0));
     }
 
     #[test]

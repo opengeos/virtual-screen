@@ -31,6 +31,7 @@ use crate::{
 };
 
 const TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
+const PREFERRED_SERVICE_PORT: u16 = 38207;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionInfo {
@@ -114,9 +115,7 @@ impl SessionManager {
 
         let interfaces = network::list_network_interfaces()?;
         let bind_addr = network::select_bind_address(&interfaces, interface_name)?;
-        let listener = TcpListener::bind(SocketAddr::new(bind_addr, 0))
-            .await
-            .map_err(|err| format!("failed to bind local server: {err}"))?;
+        let listener = bind_session_listener(bind_addr).await?;
         let port = listener
             .local_addr()
             .map_err(|err| format!("failed to read local server address: {err}"))?
@@ -154,6 +153,19 @@ impl SessionManager {
             runtime.handle.abort();
         }
         self.registry.clear().await;
+    }
+}
+
+async fn bind_session_listener(bind_addr: IpAddr) -> Result<TcpListener, String> {
+    match TcpListener::bind(SocketAddr::new(bind_addr, PREFERRED_SERVICE_PORT)).await {
+        Ok(listener) => Ok(listener),
+        Err(preferred_err) => TcpListener::bind(SocketAddr::new(bind_addr, 0))
+            .await
+            .map_err(|fallback_err| {
+                format!(
+                    "failed to bind local server on {bind_addr}:{PREFERRED_SERVICE_PORT} ({preferred_err}) or a random port ({fallback_err})"
+                )
+            }),
     }
 }
 
