@@ -10,6 +10,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
+async-stream = "0.3"
 if-addrs = "0.13"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }

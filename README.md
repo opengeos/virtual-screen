@@ -10,9 +10,10 @@ Virtual Screen is a Tauri desktop app for using an iPad browser as a KDE Linux s
 - KDE X11 and KDE Wayland compatibility detection.
 - GStreamer capability checks for `webrtcbin`, H.264, and VP8.
 - Browser viewer page for iPad Safari.
+- Authenticated MJPEG streaming for KDE X11 capture through the browser viewer.
 - GStreamer pipeline planning for the selected resolution and codec.
 
-The media sender boundary is scaffolded, but the GStreamer `webrtcbin` sender is not attached to the signaling loop yet. The iPad client will pair and report host status, but it will not receive live video until that backend is completed.
+Automatic virtual display creation is guided unless XRandR exposes a known safe virtual output. On X11, use an HDMI dummy plug or configure a virtual output if you need the iPad to behave as an extra display instead of mirroring the captured desktop area.
 
 ## Development
 

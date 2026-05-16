@@ -1,22 +1,27 @@
 use std::{
     net::{IpAddr, SocketAddr},
+    process::Stdio,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
+    body::{Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, State as AxumState,
     },
-    http::StatusCode,
+    http::{
+        header::{CACHE_CONTROL, CONTENT_TYPE},
+        StatusCode,
+    },
     response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio::{io::AsyncReadExt, net::TcpListener, sync::Mutex, task::JoinHandle};
 
 use crate::{
     client,
@@ -43,6 +48,7 @@ pub struct PeerSession {
     pub token: String,
     pub resolution: VirtualDisplayRequest,
     pub codec: Codec,
+    pub capture_source: CaptureSource,
     pub expires_at: Instant,
     pub expires_at_epoch_ms: u128,
     pub streaming_plan: StreamingPlan,
@@ -57,18 +63,19 @@ impl PeerSession {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_millis())
             .unwrap_or_default();
-        let source = CaptureSource::X11Rectangle {
+        let capture_source = CaptureSource::X11Rectangle {
             x: 0,
             y: 0,
             width: resolution.width,
             height: resolution.height,
         };
-        let streaming_plan = streaming::plan_pipeline(&source, &resolution, codec);
+        let streaming_plan = streaming::plan_pipeline(&capture_source, &resolution, codec);
 
         Self {
             token,
             resolution,
             codec,
+            capture_source,
             expires_at,
             expires_at_epoch_ms,
             streaming_plan,
@@ -170,6 +177,7 @@ fn router(registry: Arc<SessionRegistry>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/client/:token", get(client_handler))
+        .route("/stream/:token", get(stream_handler))
         .route("/signal/:token", get(signal_handler))
         .with_state(registry)
 }
@@ -191,6 +199,76 @@ async fn client_handler(
     }
 
     Html(client::client_html()).into_response()
+}
+
+async fn stream_handler(
+    Path(token): Path<String>,
+    AxumState(registry): AxumState<Arc<SessionRegistry>>,
+) -> Response {
+    let Some(session) = registry.get_valid(&token).await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+
+    let stream = async_stream::stream! {
+        let mut command = match streaming::mjpeg_command(&session.capture_source, &session.resolution) {
+            Ok(command) => command,
+            Err(err) => {
+            yield Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                err,
+            ));
+            return;
+            }
+        };
+
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                yield Err(err);
+                return;
+            }
+        };
+
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            yield Err(std::io::Error::other("GStreamer stream did not expose stdout"));
+            return;
+        };
+
+        let mut buffer = vec![0_u8; 16 * 1024];
+        loop {
+            match stdout.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(bytes_read) => {
+                    yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&buffer[..bytes_read]));
+                }
+                Err(err) => {
+                    yield Err(err);
+                    break;
+                }
+            }
+        }
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    };
+
+    Response::builder()
+        .header(CONTENT_TYPE, "multipart/x-mixed-replace; boundary=frame")
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to build stream response: {err}"),
+            )
+                .into_response()
+        })
 }
 
 async fn signal_handler(
