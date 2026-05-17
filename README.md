@@ -17,6 +17,33 @@ Automatic virtual display creation is guided unless XRandR exposes a renderable 
 
 ## Development
 
+Install the JavaScript and Rust toolchains before starting Tauri. The Tauri CLI shells out to
+`cargo`, so make sure Cargo is available in the same terminal where you run `pnpm dev`:
+
+```bash
+command -v cargo
+```
+
+If `pnpm dev` fails with `failed to run 'cargo metadata' ... No such file or directory (os error 2)`,
+Cargo is installed but not on your shell `PATH`. Load Rust's environment file:
+
+```bash
+source "$HOME/.cargo/env"
+```
+
+For zsh, make that permanent by adding this line to `~/.zshrc`:
+
+```bash
+. "$HOME/.cargo/env"
+```
+
+You can append it from the terminal with:
+
+```bash
+printf '\n. "$HOME/.cargo/env"\n' >> ~/.zshrc
+source ~/.zshrc
+```
+
 ```bash
 pnpm install
 pnpm dev
