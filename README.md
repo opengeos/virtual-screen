@@ -1,6 +1,6 @@
 # Virtual Screen
 
-Virtual Screen is a Tauri desktop app for using an iPad browser as a KDE Linux second-screen client.
+Virtual Screen is a Tauri desktop app for using any browser as a KDE Linux second-screen client.
 
 ## Current MVP
 
@@ -9,7 +9,7 @@ Virtual Screen is a Tauri desktop app for using an iPad browser as a KDE Linux s
 - One-time token pairing with automatic expiry.
 - KDE X11 and KDE Wayland compatibility detection.
 - GStreamer capability checks for `webrtcbin`, H.264, and VP8.
-- Browser viewer page for iPad Safari.
+- Browser viewer page for client devices.
 - Authenticated MJPEG streaming for KDE X11 capture through the browser viewer.
 - GStreamer pipeline planning for the selected resolution and codec.
 

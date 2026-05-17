@@ -121,7 +121,7 @@ pub async fn detect_display_capability() -> DisplayCapability {
                 Vec::new()
             } else if let Some(output) = secondary_output {
                 vec![format!(
-                    "Using connected secondary XRandR output {} as the iPad display target.",
+                    "Using connected secondary XRandR output {} as the browser display target.",
                     output.name
                 )]
             } else {
@@ -170,7 +170,7 @@ async fn prepare_x11_capture_source(
                 .find(|output| output.connected && output.primary)
                 .or_else(|| outputs.iter().find(|output| output.connected))
                 .ok_or_else(|| {
-                    "No connected XRandR output is available to anchor the iPad display."
+                    "No connected XRandR output is available to anchor the browser display."
                         .to_string()
                 })?;
             configure_virtual_output(&output_name, &anchor.name, request).await?;

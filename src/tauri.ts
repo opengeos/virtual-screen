@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type ResolutionPreset = "720p" | "1080p" | "ipad_11" | "ipad_13";
+export type ResolutionPreset = "720p" | "1080p" | "tablet_11" | "tablet_13";
 export type FrameRate = 15 | 30 | 60;
 
 export interface VirtualDisplayRequest {

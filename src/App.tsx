@@ -201,7 +201,7 @@ function App() {
           <MonitorUp size={28} />
           <div>
             <h1>Virtual Screen</h1>
-            <p>KDE iPad second screen</p>
+            <p>KDE browser second screen</p>
           </div>
         </div>
 
@@ -305,11 +305,11 @@ function App() {
         <div className="session-grid">
           <section className="pairing">
             <div>
-              <p className="eyebrow">iPad</p>
+              <p className="eyebrow">Client</p>
               <h2>{session ? "Scan to connect" : "Start a session"}</h2>
               <p>
-                Open the link in Safari on the iPad. The URL stays the same while the active
-                session controls whether streaming is available.
+                Open the link in any browser on the client device. The URL stays the same while
+                the active session controls whether streaming is available.
               </p>
             </div>
             <div className="qr-frame">

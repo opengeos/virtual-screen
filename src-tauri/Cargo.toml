@@ -1,7 +1,7 @@
 [package]
 name = "virtual-screen"
-version = "0.1.0"
-description = "Use an iPad as a browser-based second screen for KDE Linux."
+version = "0.2.0"
+description = "Use any browser as a second-screen client for KDE Linux."
 authors = ["giswqs"]
 edition = "2021"
 

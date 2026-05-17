@@ -220,7 +220,7 @@ pub fn client_html() -> &'static str {
         const request = target && (target.requestFullscreen || target.webkitRequestFullscreen);
 
         if (!request) {
-          setStatus("iPadOS may require Add to Home Screen for fullscreen.");
+          setStatus("This browser may require installing the page as an app for fullscreen.");
           return;
         }
 
