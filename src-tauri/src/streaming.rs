@@ -58,6 +58,30 @@ pub async fn mjpeg_available() -> bool {
         && gst_element_exists("fdsink").await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MjpegSettings {
+    pub frame_rate: u32,
+    pub jpeg_quality: u32,
+}
+
+pub fn mjpeg_settings(request: &VirtualDisplayRequest) -> MjpegSettings {
+    let pixels = u64::from(request.width) * u64::from(request.height);
+    let (frame_rate_cap, jpeg_quality) = if pixels >= 5_000_000 {
+        (12, 38)
+    } else if pixels >= 3_000_000 {
+        (18, 42)
+    } else if pixels >= 2_000_000 {
+        (24, 50)
+    } else {
+        (30, 55)
+    };
+
+    MjpegSettings {
+        frame_rate: request.refresh_rate.clamp(1, frame_rate_cap),
+        jpeg_quality,
+    }
+}
+
 async fn quiet_status_success(mut command: Command) -> bool {
     command
         .stdout(Stdio::null())
@@ -155,11 +179,15 @@ pub fn mjpeg_pipeline(
             )
         }
     };
-    let frame_rate = request.refresh_rate.min(30);
+    let settings = mjpeg_settings(request);
 
     Ok(format!(
-        "{source_fragment} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true max-rate={frame_rate} ! videoconvert ! videoscale ! video/x-raw,width={},height={},framerate={frame_rate}/1 ! jpegenc idct-method=ifast quality=55 ! multipartmux boundary=frame ! fdsink fd=1",
-        request.width, request.height
+        "{source_fragment} ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true max-rate={} ! videoconvert ! videoscale ! video/x-raw,width={},height={},framerate={}/1 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! jpegenc idct-method=ifast quality={} ! multipartmux boundary=frame ! fdsink fd=1 sync=false async=false",
+        settings.frame_rate,
+        request.width,
+        request.height,
+        settings.frame_rate,
+        settings.jpeg_quality
     ))
 }
 
@@ -246,11 +274,57 @@ mod tests {
 
         assert!(pipeline.contains("ximagesrc"));
         assert!(pipeline.contains("videocrop left=0 top=0 right=0 bottom=0"));
-        assert!(pipeline.contains("queue max-size-buffers=1"));
-        assert!(pipeline.contains("videorate drop-only=true max-rate=30"));
-        assert!(pipeline.contains("jpegenc idct-method=ifast quality=55"));
+        assert!(pipeline.contains("queue max-size-buffers=2"));
+        assert!(pipeline.contains("videorate drop-only=true max-rate=24"));
+        assert!(pipeline.contains("jpegenc idct-method=ifast quality=50"));
         assert!(pipeline.contains("multipartmux boundary=frame"));
-        assert!(pipeline.contains("framerate=30/1"));
+        assert!(pipeline.contains("fdsink fd=1 sync=false async=false"));
+        assert!(pipeline.contains("framerate=24/1"));
+    }
+
+    #[test]
+    fn tunes_mjpeg_settings_by_resolution() {
+        let fast = mjpeg_settings(&VirtualDisplayRequest {
+            width: 1280,
+            height: 720,
+            refresh_rate: 60,
+            position: DisplayPosition::Right,
+        });
+        assert_eq!(
+            fast,
+            MjpegSettings {
+                frame_rate: 30,
+                jpeg_quality: 55,
+            }
+        );
+
+        let tablet = mjpeg_settings(&VirtualDisplayRequest {
+            width: 2388,
+            height: 1668,
+            refresh_rate: 60,
+            position: DisplayPosition::Right,
+        });
+        assert_eq!(
+            tablet,
+            MjpegSettings {
+                frame_rate: 18,
+                jpeg_quality: 42,
+            }
+        );
+
+        let large_tablet = mjpeg_settings(&VirtualDisplayRequest {
+            width: 2752,
+            height: 2064,
+            refresh_rate: 60,
+            position: DisplayPosition::Right,
+        });
+        assert_eq!(
+            large_tablet,
+            MjpegSettings {
+                frame_rate: 12,
+                jpeg_quality: 38,
+            }
+        );
     }
 
     #[test]
