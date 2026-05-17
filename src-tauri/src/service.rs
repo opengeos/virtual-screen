@@ -36,6 +36,7 @@ use crate::{
     streaming::{self, Codec, StreamingPlan},
 };
 
+const MJPEG_READ_BUFFER_BYTES: usize = 128 * 1024;
 const TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 const PREFERRED_SERVICE_PORT: u16 = 38207;
 
@@ -447,7 +448,7 @@ fn stream_response(session: PeerSession, mut shutdown_rx: watch::Receiver<bool>)
             return;
         };
 
-        let mut buffer = vec![0_u8; 16 * 1024];
+        let mut buffer = vec![0_u8; MJPEG_READ_BUFFER_BYTES];
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
