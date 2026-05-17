@@ -1,5 +1,7 @@
 # Virtual Screen
 
+[![AUR version](https://img.shields.io/aur/version/virtual-screen-bin?logo=archlinux&label=AUR)](https://aur.archlinux.org/packages/virtual-screen-bin)
+
 Virtual Screen is a Tauri desktop app for using any browser as a KDE Linux second-screen client.
 
 ![](https://github.com/user-attachments/assets/a54fbb10-a88b-47a4-9af2-4dd6ddc09b64)
